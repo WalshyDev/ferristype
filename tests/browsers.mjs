@@ -13,6 +13,14 @@ const TYPES = {
 /** Less than this is a stray speck and not a line of text. */
 const FEWEST_PIXELS = 40;
 const MOST_MOVED = 60;
+/** No letter of a program is this wide, so a longer line of colour goes through the text. */
+const WIDEST_LINE = 20;
+/** The font draws these messages in other ways than what programs print. */
+const FAILING_PROGRAMS = [
+  'println!("{}", 2147483647 + 1);',
+  'let crabs = 1; crabs = 2; println!("{crabs} crabs");',
+  'for i in 0..400 { println!("{}", i * i * i); }',
+];
 /** Games write what somebody did into an array, and these are as long as they get. */
 const LONG_GAMES = {
   'play.html': Array(32).fill([201, 302, 403, 302]).flat(),
@@ -66,8 +74,11 @@ function findOutput(program) {
   });
 }
 
-/** Counts the pixels in parts of a picture that are not the background, which is in the corner of each part. */
-function countInk(page, picture, parts) {
+/**
+ * Counts the pixels in parts of a picture that are not the background, which is in the corner of each part, and finds the
+ * longest line of them.
+ */
+function measureInk(page, picture, parts) {
   return page.evaluate(async ([source, boxes]) => {
     const image = new Image();
     image.src = source;
@@ -82,16 +93,24 @@ function countInk(page, picture, parts) {
     return boxes.map((box) => {
       const { data } = context.getImageData(box.x, box.y, box.width, box.height);
       let ink = 0;
+      let line = 0;
+      let longest = 0;
 
       for (let i = 0; i < data.length; i += 4) {
         const difference = Math.abs(data[i] - data[0]) + Math.abs(data[i + 1] - data[1]) + Math.abs(data[i + 2] - data[2]);
 
+        if (i % (box.width * 4) === 0 || difference <= 60) {
+          line = 0;
+        }
+
         if (difference > 60) {
           ink += 1;
+          line += 1;
+          longest = Math.max(longest, line);
         }
       }
 
-      return ink;
+      return { ink, longest };
     });
   }, [`data:image/png;base64,${picture.toString('base64')}`, parts]);
 }
@@ -102,9 +121,32 @@ async function findBlanks(page, programs, errors, path) {
   const parts = await Promise.all(programs.map(findOutput));
   const picture = await page.screenshot({ fullPage: true });
 
-  for (const [i, ink] of (await countInk(page, picture, parts)).entries()) {
+  for (const [i, { ink }] of (await measureInk(page, picture, parts)).entries()) {
     if (ink < FEWEST_PIXELS) {
       errors.push(`${path}: "${labels[i]}" draws no output`);
+    }
+  }
+
+  return picture;
+}
+
+/** Adds an error for each message that is not there or has lines through it, and returns the picture. */
+async function findBrokenMessages(page, programs, errors) {
+  const elements = programs.slice(1, FAILING_PROGRAMS.length + 1);
+  await Promise.all(elements.map((element, i) => element.evaluate((program, code) => {
+    program.textContent = code;
+  }, FAILING_PROGRAMS[i])));
+
+  const parts = await Promise.all(elements.map(findOutput));
+  const picture = await page.screenshot({ fullPage: true });
+
+  for (const [i, { ink, longest }] of (await measureInk(page, picture, parts)).entries()) {
+    if (ink < FEWEST_PIXELS) {
+      errors.push(`"${FAILING_PROGRAMS[i]}" draws no message`);
+    }
+
+    if (longest > WIDEST_LINE) {
+      errors.push(`"${FAILING_PROGRAMS[i]}" draws a line of ${longest} px through its message`);
     }
   }
 
@@ -140,6 +182,14 @@ async function check(browser, address, path) {
   if (shots) {
     await mkdir(shots, { recursive: true });
     await writeFile(join(shots, `${name}-${path}.png`), picture);
+  }
+
+  if (path === 'index.html') {
+    const messages = await findBrokenMessages(page, programs, errors);
+
+    if (shots) {
+      await writeFile(join(shots, `${name}-messages.png`), messages);
+    }
   }
 
   if (LONG_GAMES[path]) {

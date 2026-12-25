@@ -82,7 +82,7 @@ The programs are the ones Moonotype measures itself with, in both languages. Fue
 | sorting 5 numbers | 23 | 0.40 ms | 32 | 0.69 ms |
 | Collatz steps from 27 (111 of them) | 46 | 1.07 ms | 63 | 1.72 ms |
 
-Ferristype is also the smaller download: 437 KiB, where Moonotype is 499 KiB.
+Ferristype is also the smaller download: 440 KiB, where Moonotype is 499 KiB.
 
 ## How it works
 

@@ -49,8 +49,8 @@ pub const ADVANCE: i16 = 600;
 pub struct Output {
     /// Printed characters, in the order of the characters of the text.
     pub characters: Family,
-    /// Whole messages, in the order of [`Panic::ALL`].
-    pub messages: Family,
+    /// The same characters in messages.
+    pub letters: Family,
     pub line: Glyph,
     pub drops: Family,
     /// Steps to the left, by how many characters.
@@ -69,7 +69,7 @@ struct Builder<'a> {
     text: &'a Text,
     output: Output,
     /// What characters and messages are until they are in their place. If the fuel runs out before that, these show
-    /// nothing.
+    /// nothing. Messages are in the order of [`Panic::ALL`].
     hidden: Family,
     hidden_messages: Family,
     sized: Family,
@@ -102,7 +102,7 @@ impl Output {
             .collect();
         let output = Self {
             characters: glyphs.marks("printed", text.list().len()),
-            messages: glyphs.marks("message", Panic::ALL.len()),
+            letters: glyphs.marks("letter of message", text.list().len()),
             line: vm.line,
             drops: glyphs.marks("down", DROPS + 1),
             lefts: glyphs.marks("left", LEFTS + 1),
@@ -149,7 +149,7 @@ impl Output {
 
     /// Lines hang off the lines before them, and characters off the ones before them. Also gives the filters for these.
     pub fn attachments(&self, text: &Set) -> (Vec<Set>, Vec<Attachment>) {
-        let shown = set![self.characters, self.messages];
+        let shown = set![self.characters, self.letters];
         let filters = vec![set![self.lefts, self.drops, self.line], set![shown, self.line]];
         let first = Attachment {
             glyphs: self.lefts.into(),
@@ -213,13 +213,7 @@ impl Builder<'_> {
         let rules = vec![rule![lines].back([done.clone()]), rule![lines].run(0, out_of_time)];
         self.pass("out of time", Some(set![done, lines]), rules);
 
-        let kept = [
-            self.output.stop,
-            self.lexer.out_of_fuel,
-            self.vm.minus,
-            self.vm.cursor,
-            self.output.line,
-        ];
+        let kept = [self.output.stop, self.vm.minus, self.vm.cursor, self.output.line];
         let kept: Set = kept.into_iter().collect();
         let kept = set![
             kept,
@@ -563,6 +557,7 @@ impl Builder<'_> {
         let gone = set![
             self.vm.cursor,
             self.output.stop,
+            self.lexer.out_of_fuel,
             self.lexer.pieces,
             self.front,
             self.slot
@@ -674,17 +669,27 @@ impl Builder<'_> {
 
         // HarfBuzz only refuses to call lookups without fuel, so these have to be called
         let Output {
-            characters, messages, ..
+            characters, letters, ..
         } = self.output;
         let (hidden, hidden_messages) = (self.hidden, self.hidden_messages);
-        let shifts = vec![
-            (hidden.into(), hidden.distance_to(characters)),
-            (hidden_messages.into(), hidden_messages.distance_to(messages)),
-        ];
-        let show = self.gsub.shift("show", shifts);
+        let show = vec![(hidden.into(), hidden.distance_to(characters))];
+        let show = self.gsub.shift("show", show);
+        let spelled = hidden_messages.iter().zip(Panic::ALL);
+        let spelled = spelled.map(|(glyph, (_, message))| {
+            let letters = message.chars().map(|letter| {
+                let mut characters = self.text.list().iter();
+                let index = characters.position(|&character| character == letter);
+                letters.at(index.expect("the font has the letters of messages"))
+            });
+            (glyph, letters.collect::<Vec<_>>())
+        });
+        let spelled = spelled.collect::<Vec<_>>();
+        let show_message = self.gsub.replace("show message", spelled);
+
         let rules = vec![
             rule![self.lexer.out_of_fuel].run(0, self.cells.delete),
-            rule![set![hidden, hidden_messages]].run(0, show),
+            rule![hidden].run(0, show),
+            rule![hidden_messages].run(0, show_message),
         ];
         self.pass("show output", None, rules);
     }
