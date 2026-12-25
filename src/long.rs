@@ -323,18 +323,38 @@ impl<'a> Long<'a> {
         let from = set![self.cells.var.small, self.cells.var.top];
         let (delete, negate) = (self.cells.delete, self.parts.negate);
         let [x, y] = [0, 1].map(|side| Set::from(self.signs.at(side)));
+        let panics = self.cells.panics;
+        // the first sign becomes the head, so that the places after it are free for what goes before the head next
+        let to_head = gsub.replace(
+            "sign to head",
+            self.signs
+                .iter()
+                .map(|sign| (sign, [self.cells.acc_head]))
+                .collect::<Vec<_>>(),
+        );
         // later marks go right before the head, so x's comes first
         let finish = |rule: Rule, signs: usize, is_negative: bool| {
             let rule = if is_negative { rule.run(signs + 1, negate) } else { rule };
-            let rule = rule.run(signs + 1, settle);
-            (1..=signs)
+            if signs == 0 {
+                return rule.run(1, settle);
+            }
+
+            // this can put a panic before the head, so it comes last
+            (2..=signs + 1)
                 .rev()
                 .fold(rule, |rule, position| rule.run(position, delete))
+                .run(1, to_head)
+                .run(1, settle)
         };
         gsub.rules(
             format!("pack {name}"),
-            Some(set![self.head, self.signs]),
+            Some(set![self.head, self.signs, panics]),
             vec![
+                // a panic is right before the head, and nothing but that matters then
+                rule![from.clone(), self.signs, self.signs, panics]
+                    .run(2, delete)
+                    .run(1, delete),
+                rule![from.clone(), self.signs, panics].run(1, delete),
                 finish(rule![from.clone(), x.clone(), y.clone(), self.head], 2, is_negative[2]),
                 finish(rule![from.clone(), x, self.head], 1, is_negative[0]),
                 finish(rule![from.clone(), y, self.head], 1, is_negative[1]),
@@ -352,6 +372,39 @@ impl<'a> Long<'a> {
                 [(cells.high[0].at(value), to), (cells.digit.at(value), to)]
             }),
         )
+    }
+
+    /// Lookups that copy a finished number over the groups of x, highest first. What is taken away is all after it then, and
+    /// Core Text gives those places to the next long operation.
+    fn move_to_front(&self, gsub: &mut Gsub) -> [Lookup; 4] {
+        let (cells, acc) = (self.cells, self.cells.acc);
+        let tops = acc.top.range(TOP_ZERO..TOP_ZERO + 3);
+        let rules = tops
+            .iter()
+            .map(|top| {
+                let set = gsub.replace(
+                    "copy top digit",
+                    cells.digit.iter().map(|glyph| (glyph, [top])).collect::<Vec<_>>(),
+                );
+                rule![self.digit, top].run(0, set)
+            })
+            .collect();
+        let top = gsub.rules("top to front", Some(tops), rules);
+        let groups = [2, 1, 0].map(|group| {
+            let family = acc.groups[group];
+            let zero = gsub.replace(
+                "group at front",
+                cells
+                    .digit
+                    .iter()
+                    .map(|glyph| (glyph, [family.at(0)]))
+                    .collect::<Vec<_>>(),
+            );
+            let pattern = |from: Set| rule![set![self.digit, family], from];
+            let rules = cells.copy_back(gsub, Some(&family.into()), family, &pattern, Some(zero));
+            gsub.rules("group to front", Some(family.into()), rules)
+        });
+        [top, groups[0], groups[1], groups[2]]
     }
 
     // ---- multiplication ---------------------------------------------------------------------------------------------
@@ -415,7 +468,9 @@ impl<'a> Long<'a> {
         let mut past_top = workspace.clone();
         past_top[place(3)] = cells.high[0].range(3..2000);
         let clean = Rule::new(workspace.clone()).run(place(3), to_top);
-        let clean = (1..=PRODUCT)
+        let to_front = self.move_to_front(gsub);
+        let clean = (0..4).fold(clean, |rule, index| rule.run(X + index, to_front[index]));
+        let clean = (Y..=place(0))
             .rev()
             .fold(clean, |rule, position| rule.run(position, delete));
         let clean = gsub.rules(
@@ -726,11 +781,12 @@ impl<'a> Long<'a> {
         let start = gsub.rules("start division", None, vec![start]);
         let finish = if is_remainder {
             let to_top = self.to_acc(gsub);
-            (1..REMAINDER)
+            let to_front = self.move_to_front(gsub);
+            let rule = Rule::new(workspace.clone()).run(place(3), to_top);
+            let rule = (0..4).fold(rule, |rule, index| rule.run(X + index, to_front[index]));
+            (Y..REMAINDER + 4)
                 .rev()
-                .fold(Rule::new(workspace.clone()).run(place(3), to_top), |rule, position| {
-                    rule.run(position, delete)
-                })
+                .fold(rule, |rule, position| rule.run(position, delete))
         } else {
             let rule = (Y..REMAINDER + 4)
                 .rev()

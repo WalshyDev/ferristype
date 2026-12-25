@@ -1,6 +1,7 @@
 //! Draws the glyphs and writes the font file. The outlines are the ones of JetBrains Mono.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use read_fonts::tables::glyf::CompositeGlyphFlags;
 use read_fonts::types::GlyphId;
@@ -62,6 +63,59 @@ fn colour(role: Role) -> u16 {
 
 type Bounds = [i16; 4];
 
+/// How big a glyph is, or the biggest ones of a font.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Size {
+    points: u16,
+    contours: u16,
+    parts: u16,
+    /// How many glyphs are inside each other.
+    depth: u16,
+}
+
+impl Size {
+    fn most(self, other: Self) -> Self {
+        Self {
+            points: self.points.max(other.points),
+            contours: self.contours.max(other.contours),
+            parts: self.parts.max(other.parts),
+            depth: self.depth.max(other.depth),
+        }
+    }
+}
+
+/// The glyphs that an outline is made of, and where in it they are.
+fn parts(data: &[u8]) -> Vec<(Range<usize>, Glyph)> {
+    let word = |at: usize| u16::from_be_bytes([data[at], data[at + 1]]);
+    let mut parts = Vec::new();
+    let mut at = 10;
+    loop {
+        let flags = CompositeGlyphFlags::from_bits_truncate(word(at));
+        let has = |flag| flags.contains(flag);
+        let places = if has(CompositeGlyphFlags::ARG_1_AND_2_ARE_WORDS) {
+            4
+        } else {
+            2
+        };
+        let scale = if has(CompositeGlyphFlags::WE_HAVE_A_SCALE) {
+            2
+        } else if has(CompositeGlyphFlags::WE_HAVE_AN_X_AND_Y_SCALE) {
+            4
+        } else if has(CompositeGlyphFlags::WE_HAVE_A_TWO_BY_TWO) {
+            8
+        } else {
+            0
+        };
+        let end = at + 4 + places + scale;
+        parts.push((at..end, word(at + 2)));
+        if !has(CompositeGlyphFlags::MORE_COMPONENTS) {
+            return parts;
+        }
+
+        at = end;
+    }
+}
+
 /// The outline of each glyph, and how much room it takes.
 struct Outlines<'a> {
     source: FontRef<'a>,
@@ -95,31 +149,12 @@ impl Outlines<'_> {
         }
 
         let mut bytes = raw[..10].to_vec();
-        let mut at = 10;
-        loop {
-            let flags = CompositeGlyphFlags::from_bits_truncate(word(at));
-            let part = self.take(u32::from(word(at + 2)));
-            let has = |flag| flags.contains(flag);
-            let mut size = if has(CompositeGlyphFlags::ARG_1_AND_2_ARE_WORDS) {
-                4
-            } else {
-                2
-            };
-            if has(CompositeGlyphFlags::WE_HAVE_A_SCALE) {
-                size += 2;
-            } else if has(CompositeGlyphFlags::WE_HAVE_AN_X_AND_Y_SCALE) {
-                size += 4;
-            } else if has(CompositeGlyphFlags::WE_HAVE_A_TWO_BY_TWO) {
-                size += 8;
-            }
+        for (range, part) in parts(&raw) {
+            let flags = CompositeGlyphFlags::from_bits_truncate(word(range.start));
             bytes
                 .u16((flags - CompositeGlyphFlags::WE_HAVE_INSTRUCTIONS).bits())
-                .u16(part);
-            bytes.extend(&raw[at + 4..at + 4 + size]);
-            at += 4 + size;
-            if !has(CompositeGlyphFlags::MORE_COMPONENTS) {
-                break;
-            }
+                .u16(self.take(u32::from(part)));
+            bytes.extend(&raw[range.start + 4..range.end]);
         }
         bytes
     }
@@ -140,6 +175,46 @@ impl Outlines<'_> {
     fn bounds(&self, glyph: Glyph) -> Option<Bounds> {
         let data = &self.data[usize::from(glyph)];
         (!data.is_empty()).then(|| [1, 2, 3, 4].map(|at| i16::from_be_bytes([data[2 * at], data[2 * at + 1]])))
+    }
+
+    fn size(&self, glyph: Glyph) -> Size {
+        let data = &self.data[usize::from(glyph)];
+        let word = |at: usize| u16::from_be_bytes([data[at], data[at + 1]]);
+        if data.is_empty() {
+            return Size::default();
+        }
+
+        let contours = word(0);
+        if contours as i16 >= 0 {
+            return Size {
+                points: if contours == 0 {
+                    0
+                } else {
+                    word(8 + 2 * usize::from(contours)) + 1
+                },
+                contours,
+                ..Size::default()
+            };
+        }
+
+        let mut size = Size::default();
+        for (_, part) in parts(data) {
+            let inside = self.size(part);
+            size.points += inside.points;
+            size.contours += inside.contours;
+            size.parts += 1;
+            size.depth = size.depth.max(inside.depth + 1);
+        }
+        size
+    }
+
+    /// The biggest glyphs with an outline of their own, and the biggest ones made of others. These have to be right: Windows
+    /// draws nothing at all with a font that asks for too much room.
+    fn most(&self) -> (Size, Size) {
+        let sizes = (0..self.data.len() as Glyph).map(|glyph| self.size(glyph));
+        let (simple, composite): (Vec<Size>, Vec<Size>) = sizes.partition(|size| size.parts == 0);
+        let most = |sizes: Vec<Size>| sizes.into_iter().fold(Size::default(), Size::most);
+        (most(simple), most(composite))
     }
 
     /// An outline made of others, each moved to its place.
@@ -229,7 +304,12 @@ fn palette_table() -> Vec<u8> {
 /// find out what script each glyph is from, again for each size and palette, which took it 150 ms each time.
 const SMOOTH: [u8; 7] = [0xB8, 0x01, 0xFF, 0x85, 0xB0, 0x04, 0x8D];
 
-fn metrics_tables(bounds: Bounds, glyphs: usize, wide: usize, points: [u16; 4]) -> BTreeMap<[u8; 4], Vec<u8>> {
+fn metrics_tables(
+    bounds: Bounds,
+    glyphs: usize,
+    wide: usize,
+    (simple, composite): (Size, Size),
+) -> BTreeMap<[u8; 4], Vec<u8>> {
     let mut head = Vec::new();
     head.u32(0x10000)
         .u32(0x10000)
@@ -255,15 +335,11 @@ fn metrics_tables(bounds: Bounds, glyphs: usize, wide: usize, points: [u16; 4]) 
         .u16s([1, 0, 0, 0, 0, 0, 0, 0])
         .u16(wide as u16 + 1);
 
-    let [most_points, most_contours, most_parts, depth] = points;
     let mut maxp = Vec::new();
-    maxp.u32(0x10000).u16(glyphs as u16).u16s([
-        most_points,
-        most_contours,
-        most_points.saturating_mul(8),
-        most_contours.saturating_mul(8),
-    ]);
-    maxp.u16s([2, 0, 0, 0, 0, 1, 0, most_parts, depth]);
+    maxp.u32(0x10000)
+        .u16(glyphs as u16)
+        .u16s([simple.points, simple.contours, composite.points, composite.contours]);
+    maxp.u16s([2, 0, 0, 0, 0, 1, 0, composite.parts, composite.depth]);
 
     let mut os2 = Vec::new();
     os2.u16(4)
@@ -429,22 +505,7 @@ pub fn build(machine: &Machine) -> Built {
     // pages like to turn some spaces into this
     characters.insert(0xA0, text.glyph(Role::Plain, ' '));
 
-    let source_maxp = source.maxp().expect("the source has limits");
-    let most = |one: Option<u16>, other: Option<u16>| one.unwrap_or(0).max(other.unwrap_or(0));
-    let longest = Panic::ALL
-        .iter()
-        .map(|(_, message)| message.len())
-        .max()
-        .unwrap_or(0)
-        .max(OUT_OF_FUEL.len());
-    let letters = longest as u16;
-    let limits = [
-        most(source_maxp.max_points(), source_maxp.max_composite_points()).saturating_mul(letters),
-        most(source_maxp.max_contours(), source_maxp.max_composite_contours()).saturating_mul(letters),
-        letters,
-        source_maxp.max_component_depth().unwrap_or(1) + 1,
-    ];
-    let mut tables = metrics_tables(bounds.expect("some glyphs can be seen"), count, wide, limits);
+    let mut tables = metrics_tables(bounds.expect("some glyphs can be seen"), count, wide, outlines.most());
     tables.extend([
         (*b"GDEF", build_gdef(&classes, &built.mark_sets)),
         (*b"GPOS", build_gpos(&attachments)),

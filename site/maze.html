@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A 3D maze, drawn by a font</title>
+<meta name="description" content="A maze to walk around in, written in one line of Rust and drawn by the font it is set in.">
+<meta name="color-scheme" content="light dark">
+<link rel="canonical" href="https://ferristype.walshy.dev/maze">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://ferristype.walshy.dev/maze">
+<meta property="og:title" content="A 3D maze, drawn by a font">
+<meta property="og:description" content="A maze to walk around in, written in one line of Rust and drawn by the font it is set in.">
+<meta property="og:image" content="https://ferristype.walshy.dev/preview-maze.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A line of Rust, and the corridor that it draws">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="favicon.svg">
+<link rel="preload" href="Ferristype.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="play">
+<main>
+<div class="top">
+<h1>// A 3D maze, drawn by a font</h1>
+<fieldset class="theme">
+<legend>Theme</legend>
+<label><input type="radio" name="theme" id="auto" checked> Auto</label>
+<label><input type="radio" name="theme" id="light"> Light</label>
+<label><input type="radio" name="theme" id="dark"> Dark</label>
+</fieldset>
+</div>
+<pre class="program board view" role="img" aria-label="The view down a corridor. It is drawn by the font, so it cannot be read out." style="--rows: 16">let moves = [101]; let wave = [0i32, 10, 18, 23, 25, 23, 18, 10, 0, -10, -18, -23, -25, -23, -18, -10]; let map = [127, 69, 85, 81, 95, 65, 119, 69, 81, 127]; let bits = [1, 2, 4, 8, 16, 32, 64]; let (mut x, mut y, mut way) = (150, 150, 4); for turn in moves { for step in 0..turn % 100 { if turn &gt; 400 { way += 1; } else if turn &gt; 300 { way += 15; } else { let u = x + wave[(way + 4) % 16] * (3 - turn / 100 * 2); let v = y + wave[way] * (3 - turn / 100 * 2); if map[v as usize / 100] / bits[u as usize / 100] % 2 == 0 { x = u; y = v; } } way %= 16; } } let (ahead, aside) = (wave[(way + 4) % 16], wave[way]); let mut walls = [7; 40]; for turn in 0..40 { let step = ahead - aside * (39 - turn * 2) / 60; let down = aside + ahead * (39 - turn * 2) / 60; let (mut u, mut v, mut way) = (x, y, 0); while map[v as usize / 100] / bits[u as usize / 100] % 2 == 0 { u += step; v += down; way += 1; } if way &gt; 4 { walls[turn as usize] = 28 / way; } if v &gt; 900 &amp;&amp; u &gt; 500 { walls[turn as usize] += 8; } } let wave = ["█", "█", "▓", "▓", "▒", "▒", "░", "░"]; let mut look = [" "; 16]; for turn in 0..15 { if turn &lt; 8 { look[7 - turn] = wave[turn]; look[15 - turn] = "◆"; } else { look[turn - 8] = "·"; look[turn] = "·"; } for way in walls { print!("{}", look[way]); } println!(); } if y &gt; 800 &amp;&amp; x &gt; 500 { println!("you found the way out"); }                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        </pre>
+<div class="controls">
+<div class="pad">
+<button type="button" data-kind="1" aria-label="Walk">↑</button>
+<button type="button" data-kind="4" aria-label="Turn left">←</button>
+<button type="button" data-kind="2" aria-label="Walk backwards">↓</button>
+<button type="button" data-kind="3" aria-label="Turn right">→</button>
+</div>
+<div>
+<p id="status" role="status">Find the door made of diamonds. The up arrow walks, left and right turn, and Backspace takes a step back in time.</p>
+<p><button type="button" id="again" class="button">Start again</button> <button type="button" id="undo" class="button">Step back</button></p>
+</div>
+</div>
+<section>
+<h2>// how it works</h2>
+<p>The line above the picture is the whole program. It walks through your steps from the start, sends 40 rays out from where you end up, counts how far each one gets before it hits a wall, and draws the columns.</p>
+<p>The page has a little JavaScript, because a font cannot see your keyboard. All it does is write your steps into the array at the start of the line. The page never finds out where you are or whether you found the door.</p>
+<p><a href="play.html">Play Snake</a>, or <a href="index.html">see what else the font can do</a>.</p>
+</section>
+</main>
+<footer><p>The source is <a href="https://github.com/WalshyDev/ferristype">on GitHub</a>. The letters come from JetBrains Mono, under the <a href="OFL.txt">SIL Open Font License 1.1</a>. Ferristype is not affiliated with the Rust Foundation.</p></footer>
+<script src="maze.js"></script>
+</body>
+</html>

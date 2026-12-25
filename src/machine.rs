@@ -11,10 +11,11 @@ use crate::text::Text;
 use crate::vm::{Code, Vm};
 use crate::{rule, set};
 
-/// How many times a program can go back to something before it is out of time.
-pub const SWEEPS: usize = 1500;
-/// After how many of those to see if it is over. Sweeps over a line without a machine in it cost next to nothing.
-const CHECKPOINTS: [usize; 5] = [20, 60, 150, 400, 1000];
+/// How many times the machine goes over the line. Each of these costs a little even when the program is over, and in Safari
+/// that adds up.
+pub const SWEEPS: usize = 30;
+/// How many of those are quick ones, which take a few turns of each loop. The others take over a thousand turns.
+const NEAR_SWEEPS: usize = 10;
 
 pub struct Machine {
     pub glyphs: Glyphs,
@@ -42,10 +43,10 @@ impl Machine {
         boot(&mut gsub, &cells, &vm, &lexer, &compiler, [wall, stop]);
         gsub.build_wall(wall, set![vm.lines, vm.cursor, vm.line, stop, cells.sum]);
         for sweep in 0..SWEEPS {
-            gsub.pass(vm.run);
-            if CHECKPOINTS.contains(&(sweep + 1)) {
+            if sweep == NEAR_SWEEPS {
                 vm.clean_up(&mut gsub, &cells);
             }
+            gsub.pass(if sweep < NEAR_SWEEPS { vm.run } else { vm.run_far });
         }
         let output = Output::new(&mut glyphs, &mut gsub, &cells, &vm, &lexer, &text, stop);
         cells.finish(
@@ -98,12 +99,13 @@ fn boot(gsub: &mut Gsub, cells: &Cells, vm: &Vm, lexer: &Lexer, compiler: &Compi
         vm.cursor,
         stop,
     ];
-    let memory = [&[vm.glyph(Code::Halt), frame], after.as_slice()].concat();
+    let before = [cells.operand.at(0), frame];
+    let memory = [&[vm.glyph(Code::Halt)], before.as_slice(), after.as_slice()].concat();
     let memory = gsub.replace("memory", [(end, memory)]);
     let mut rules: Vec<Rule> = Vec::new();
     for (refusal, panic) in refusals {
         let message = cells.panics.at(panic_index(panic));
-        let failed = [&[vm.hot(Code::Halt), frame, message], after.as_slice()].concat();
+        let failed = [&[vm.paused(), vm.glyph(Code::Halt), frame, message], after.as_slice()].concat();
         let failed = gsub.replace("memory of nothing", [(end, failed)]);
         rules.push(rule![end].back([refusal.into()]).run(0, failed));
     }
@@ -185,7 +187,7 @@ mod tests {
         let Ok(program) = std::env::var("PROGRAM") else { return };
         let mut machine = Machine::new();
         let passes: usize = std::env::var("PASSES").map_or(usize::MAX, |count| count.parse().expect("a number"));
-        machine.gsub.keep_passes(passes);
+        machine.gsub.keep_passes(passes, machine.vm.run);
         let bench = Bench::with_text(&machine.glyphs, &machine.gsub, &machine.characters());
         let (line, operations) = bench.run_text(&program);
         let marks = line.iter().filter(|&&glyph| machine.glyphs.is_mark(glyph));
@@ -263,8 +265,8 @@ mod tests {
             (r#"println!("{}", 1 2);"#, "error: not valid Rust, or not supported"),
             (r#"let a = 1000; let b = &a; println!("{}", *b - -a);"#, "2000"),
             (
-                r#"loop { print!("ab \"x\" "); }"#,
-                &(r#"ab "x" "#.repeat(1500) + "\nerror: too many loops for one line"),
+                r#"for _ in 0..1500 { print!("ab \"x\" "); }"#,
+                &r#"ab "x" "#.repeat(1500),
             ),
             (
                 r#"let mut n = 999; loop { println!("{n} {{}}"); n *= 40; }"#,

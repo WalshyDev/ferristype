@@ -1,6 +1,8 @@
 //! Writes the OpenType layout tables (GSUB, GPOS, GDEF) from a small in-memory model of lookups.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 
 use crate::bytes::{Put, Table, TooFar};
 use crate::set;
@@ -27,10 +29,6 @@ impl Rule {
             input: input.into_iter().collect(),
             ..Self::default()
         }
-    }
-
-    pub fn first(&self) -> &Set {
-        &self.input[0]
     }
 
     pub fn back(mut self, back: impl IntoIterator<Item = Set>) -> Self {
@@ -97,7 +95,7 @@ macro_rules! rule {
 /// What some glyphs turn into, if the glyph after them is in the set. Without one, they always do.
 pub type BackwardStep = (Option<Set>, BTreeMap<Glyph, Glyph>);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Kind {
     Declared,
     /// Each glyph turns into any number of others.
@@ -127,10 +125,14 @@ const MAX_CLASS_EXPANSION: usize = 8;
 /// this many steps left out a class, because it does not look for class 0.
 const MAX_SCAN: usize = 300_000;
 const EXTENSION: u16 = 7;
+/// HarfBuzz runs 64 lookups inside of each other, and leaves out the ones that would be further in. This leaves room for
+/// the ones that run themselves.
+const MAX_DEPTH: usize = 60;
 
 #[derive(Default)]
 pub struct Gsub {
     lookups: Vec<Definition>,
+    by_hash: HashMap<u64, Vec<Lookup>>,
     /// The lookups that run on every line, in order. One can be in here many times.
     top: Vec<Lookup>,
     /// A glyph that searches stop at, and what is past it.
@@ -138,13 +140,30 @@ pub struct Gsub {
 }
 
 impl Gsub {
+    /// Adds a lookup, or finds the one that does the same.
     fn add(&mut self, name: impl Into<String>, kind: Kind, filter: Option<Set>) -> Lookup {
+        let next = Lookup(self.lookups.len());
+        if !matches!(kind, Kind::Declared) {
+            let mut hasher = DefaultHasher::new();
+            (&kind, &filter).hash(&mut hasher);
+            let same_hash = self.by_hash.entry(hasher.finish()).or_default();
+            let same = same_hash.iter().find(|lookup| {
+                let other = &self.lookups[lookup.0];
+                other.kind == kind && other.filter == filter
+            });
+            if let Some(&same) = same {
+                return same;
+            }
+
+            same_hash.push(next);
+        }
+
         self.lookups.push(Definition {
             name: name.into(),
             kind,
             filter,
         });
-        Lookup(self.lookups.len() - 1)
+        next
     }
 
     pub fn replace<To: AsRef<[Glyph]>>(
@@ -209,10 +228,11 @@ impl Gsub {
         definition.filter = filter;
     }
 
-    /// Leaves out everything past some passes, and says which is the last one.
+    /// Leaves out everything past some passes, or from one that is given, and says which is the last one.
     #[cfg(test)]
-    pub fn keep_passes(&mut self, count: usize) {
-        self.top.truncate(count);
+    pub fn keep_passes(&mut self, count: usize, before: Lookup) {
+        let first = self.top.iter().position(|&lookup| lookup == before);
+        self.top.truncate(count.min(first.unwrap_or(usize::MAX)));
         println!(
             "{} passes, up to {}",
             self.top.len(),
@@ -774,10 +794,6 @@ fn lookup_list(headers: &[Header], subtables: &[(u16, Vec<u8>)]) -> (Vec<u8>, us
     list.u16(headers.len() as u16);
     list.u16s(ids.into_iter().map(|id| starts[id]));
 
-    if std::env::var("LOOKUPS").is_ok() {
-        println!("{} different lookups end at {at}", unique.items.len());
-    }
-
     let extensions = at;
     for header in &unique.items {
         let start = list.len();
@@ -826,6 +842,32 @@ impl Gsub {
         found
     }
 
+    /// How many lookups run inside of each other at most, for each lookup that something uses.
+    fn depths(&self) -> HashMap<Lookup, usize> {
+        fn depth(gsub: &Gsub, lookup: Lookup, known: &mut HashMap<Lookup, usize>) -> usize {
+            if let Some(&depth) = known.get(&lookup) {
+                return depth;
+            }
+
+            let Kind::Rules(rules) = &gsub.lookups[lookup.0].kind else {
+                return 0;
+            };
+            // some run themselves again, but never more than once
+            known.insert(lookup, 0);
+            let called = rules.iter().flat_map(|rule| &rule.actions);
+            let deepest = called.map(|&(_, called)| 1 + depth(gsub, called, known)).max();
+            let deepest = deepest.unwrap_or(0);
+            known.insert(lookup, deepest);
+            deepest
+        }
+
+        let mut known = HashMap::new();
+        for &lookup in &self.top {
+            depth(self, lookup, &mut known);
+        }
+        known
+    }
+
     fn visible(&self, order: &[Lookup]) -> HashMap<Vec<Rule>, Set> {
         let mut filters: HashMap<&Vec<Rule>, Vec<Option<&Set>>> = HashMap::new();
         for lookup in order {
@@ -847,6 +889,11 @@ impl Gsub {
 
     pub fn build(&self, feature: &[u8; 4], mark_sets: Vec<Set>, glyphs: usize) -> Built {
         let order = self.reachable();
+        for (lookup, depth) in self.depths() {
+            let name = &self.lookups[lookup.0].name;
+            assert!(depth <= MAX_DEPTH, "{name} runs {depth} lookups inside of each other");
+        }
+
         let mut index_of: HashMap<Lookup, u16> = HashMap::new();
         for (index, &lookup) in order.iter().enumerate() {
             index_of.entry(lookup).or_insert(index as u16);

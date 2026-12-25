@@ -23,29 +23,65 @@
 /* the day is a beach and the night is the sea floor */
 :root {
   color-scheme: light dark;
-  --page: light-dark(#dcebe7, #0a2529);
-  --hero: light-dark(#bfdfdc, #061a1e);
-  --paper: light-dark(#f7fcfa, #10343a);
-  --line: light-dark(#b4d2ce, #1d4a50);
-  --ink: light-dark(#12292b, #d5e8e5);
-  --strong: light-dark(#0d3b40, #f2fbf9);
-  --shell: light-dark(#c8420c, #ff9468);
-  --on-shell: light-dark(#fff, #1d0d05);
-  --stone: light-dark(#7f9c9e, #5f8287);
-  --red: light-dark(#c2233c, #ff8391);
-  --blue: light-dark(#0d5f93, #7cc6f5);
-  --gold: light-dark(#8a5d00, #f0c765);
-  --violet: light-dark(#6d3c96, #cfa9f2);
-  --green: light-dark(#1f6b43, #8bdc9f);
+  --page: #dcebe7;
+  --hero: #bfdfdc;
+  --paper: #f7fcfa;
+  --line: #b4d2ce;
+  --ink: #12292b;
+  --strong: #0d3b40;
+  --shell: #c8420c;
+  --on-shell: #fff;
+  --stone: #7f9c9e;
+  --red: #c2233c;
+  --blue: #0d5f93;
+  --gold: #8a5d00;
+  --violet: #6d3c96;
+  --green: #1f6b43;
   --code: --day;
   --heading: --day-heading;
   --edge: clamp(1.1rem, 5vw, 5rem);
 }
+/* twice, because light-dark() is too new for some phones */
 @media (prefers-color-scheme: dark) {
-  :root { --code: --night; --heading: --night-heading; }
+  :root:not(:has(#light:checked)) {
+    --page: #0a2529;
+    --hero: #061a1e;
+    --paper: #10343a;
+    --line: #1d4a50;
+    --ink: #d5e8e5;
+    --strong: #f2fbf9;
+    --shell: #ff9468;
+    --on-shell: #1d0d05;
+    --stone: #5f8287;
+    --red: #ff8391;
+    --blue: #7cc6f5;
+    --gold: #f0c765;
+    --violet: #cfa9f2;
+    --green: #8bdc9f;
+    --code: --night;
+    --heading: --night-heading;
+  }
 }
-:root:has(#light:checked) { color-scheme: light; --code: --day; --heading: --day-heading; }
-:root:has(#dark:checked) { color-scheme: dark; --code: --night; --heading: --night-heading; }
+:root:has(#dark:checked) {
+  color-scheme: dark;
+  --page: #0a2529;
+  --hero: #061a1e;
+  --paper: #10343a;
+  --line: #1d4a50;
+  --ink: #d5e8e5;
+  --strong: #f2fbf9;
+  --shell: #ff9468;
+  --on-shell: #1d0d05;
+  --stone: #5f8287;
+  --red: #ff8391;
+  --blue: #7cc6f5;
+  --gold: #f0c765;
+  --violet: #cfa9f2;
+  --green: #8bdc9f;
+  --code: --night;
+  --heading: --night-heading;
+}
+:root:has(#light:checked) { color-scheme: light; }
 
 * { box-sizing: border-box; }
 body {
@@ -62,11 +98,17 @@ body {
 }
 /* a heading is a program too, and wrapping would cut it in two */
 h1, h2 { white-space: nowrap; font-palette: var(--heading); }
-h1 { margin: 0; font-size: clamp(.875rem, 3.9vw, 1.75rem); }
+h1 { --size: clamp(.875rem, 3.9vw, 1.75rem); margin: 0; }
 h2 { margin: 0 0 .75rem; font-size: 1.375rem; }
+.program { --size: .875rem; }
+/* Chrome makes letters a little narrower than it says at sizes that are not whole or half, so the output of a long
+   program would be to the left of it */
+h1, .program { font-size: var(--size); }
+@supports (width: round(down, 1px, 1px)) {
+  h1, .program { font-size: round(down, var(--size), .5px); }
+}
 .program {
   margin: 0;
-  font-size: .875rem;
   line-height: 1.32;
   height: calc((var(--rows) + 1) * 1.32em + 2.4rem);
   padding: 1rem 1.2rem;
@@ -115,7 +157,7 @@ code { font: .92em ui-monospace, Menlo, Consolas, monospace; }
   grid-column: 1 / -1;
   grid-row: 2;
   padding: 0 0 .6rem;
-  font-size: clamp(.8rem, 1.75vw, 1.5rem);
+  --size: clamp(.8rem, 1.75vw, 1.5rem);
   height: calc((var(--rows) + 1) * 1.32em + 1.4rem);
   background: none;
 }
@@ -133,7 +175,15 @@ section > p, section > ul { max-width: 42rem; }
   gap: 2rem 1.5rem;
   margin-top: 1.8rem;
 }
-figure { display: flex; flex-direction: column; min-width: 0; margin: 0; }
+/* programs run when they are about to be seen. Their height does not depend on what they print, so nothing moves */
+figure {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin: 0;
+  content-visibility: auto;
+  contain-intrinsic-height: auto calc((var(--rows) + 1) * 1.155rem + 4.55rem);
+}
 figure .program { flex: 1 0 auto; }
 figcaption { margin-bottom: .45rem; }
 .wide { grid-column: 1 / -1; }
@@ -144,7 +194,7 @@ li + li { margin-top: .4rem; }
 .race dt { text-align: right; }
 .race dd { margin: 0; font-size: .875rem; line-height: 1.3; font-variant-numeric: tabular-nums; }
 .bar { display: flex; white-space: nowrap; align-items: center; gap: .5rem; }
-.bar::before { content: ""; flex: none; width: calc(var(--ms) / 9.6 * (100% - 4.5rem)); height: .8rem; background: var(--stone); }
+.bar::before { content: ""; flex: none; width: calc(var(--ms) / 1.95 * (100% - 4.5rem)); height: .8rem; background: var(--stone); }
 .bar.ours::before { background: var(--shell); }
 .key { display: flex; gap: 1.5rem; }
 .key span::before { content: ""; display: inline-block; width: .8rem; height: .8rem; margin-right: .5rem; background: var(--stone); }
@@ -157,12 +207,14 @@ footer p { max-width: 44rem; margin: 0; }
 .board {
   --out: var(--green);
   margin-top: 1.8rem;
-  font-size: clamp(.95rem, 4.1vw, 1.75rem);
+  --size: clamp(.95rem, 4.1vw, 1.75rem);
   overflow: hidden;
   touch-action: none;
   user-select: none;
   cursor: default;
 }
+/* 40 columns have to fit on a phone */
+.view { --out: var(--shell); --size: clamp(.8rem, 3.55vw, 1.6rem); }
 .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 1.5rem 2.5rem; margin-top: 1.5rem; }
 .controls p { margin: 0 0 .6rem; }
 .pad { display: grid; grid-template-columns: repeat(3, 3.2rem); gap: .35rem; }
