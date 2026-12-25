@@ -39,7 +39,7 @@ impl Machine {
         let compiler = Compiler::new(&mut glyphs, &mut gsub, &cells, &lexer, &vm);
 
         let stop = Output::stop(&mut glyphs);
-        let wall = glyphs.mark("wall");
+        let wall = cells.wall;
         boot(&mut gsub, &cells, &vm, &lexer, &compiler, [wall, stop]);
         gsub.build_wall(wall, set![vm.lines, vm.cursor, vm.line, vm.marks, stop, cells.sum]);
         for sweep in 0..SWEEPS {
@@ -102,16 +102,19 @@ fn boot(gsub: &mut Gsub, cells: &Cells, vm: &Vm, lexer: &Lexer, compiler: &Compi
     let before = [cells.operand.at(0), frame];
     let memory = [&[vm.glyph(Code::Halt)], before.as_slice(), after.as_slice()].concat();
     let memory = gsub.replace("memory", [(end, memory)]);
+    let errors: Set = refusals.iter().map(|&(refusal, _)| refusal).collect();
     let mut rules: Vec<Rule> = Vec::new();
     for (refusal, panic) in refusals {
         let message = cells.panics.at(panic_index(panic));
         let failed = [&[vm.paused(), vm.glyph(Code::Halt), frame, message], after.as_slice()].concat();
         let failed = gsub.replace("memory of nothing", [(end, failed)]);
-        rules.push(rule![end].back([refusal.into()]).run(0, failed));
+        rules.push(rule![refusal, end].run(1, failed));
     }
-    rules.push(rule![end].run(0, memory));
-    let errors: Set = refusals.iter().map(|&(refusal, _)| refusal).collect();
-    pass(gsub, "boot", set![end, errors], rules);
+    pass(gsub, "boot after an error", set![end, errors], rules);
+    let small = cells.var.small;
+    let literals = gsub.shift("literals", vec![(small.into(), small.distance_to(cells.literal))]);
+    gsub.pass(literals);
+    gsub.pass(memory);
 
     let rules = vec![rule![entry, errors], rule![entry].run(0, vm.start)];
     pass(gsub, "start", set![entry, errors, frame], rules);

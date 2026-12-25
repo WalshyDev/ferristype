@@ -510,7 +510,20 @@ impl Builder<'_> {
                 .back(width.before.into_iter().chain([end]))
                 .run(0, wide_hole_end)
         });
-        let first = widths.chain([rule![one('}')].back([hole_start.clone()]).run(0, hole_end)]);
+        // most characters are next to others of the same kind, and nothing that is looked for below starts there
+        let after_plain = any.minus(&set![one('"'), one('/')]);
+        let after_text = any.minus(&set![one('"'), one('\\'), one('{'), one('}')]);
+        let code = [8, 4, 2, 1].map(|count| {
+            Rule::new(std::iter::repeat_n(after_plain.clone(), count))
+                .back([any.clone()])
+                .consume()
+        });
+        let quick = code
+            .into_iter()
+            .chain([rule![after_text].back([text.all(Role::Text)]).run(0, to(Role::Text))]);
+        let first = quick
+            .chain(widths)
+            .chain([rule![one('}')].back([hole_start.clone()]).run(0, hole_end)]);
         rules.splice(0..0, first);
         self.pass("roles", None, rules);
     }
@@ -544,7 +557,10 @@ impl Builder<'_> {
             .rev()
             .fold(row(text.fuel.into()), |rule, position| rule.run(position, delete));
 
-        self.pass("fold fuel", None, vec![fold.run(0, widen), row(bases).consume()]);
+        // there is no whole block in what is left at the end, and trying to find one at each place is slow
+        let rest = [32, 16, 8, 4, 2, 1].map(|count| Rule::new(std::iter::repeat_n(bases.clone(), count)).consume());
+        let rules = [fold.run(0, widen), row(bases.clone()).consume()];
+        self.pass("fold fuel", None, rules.into_iter().chain(rest).collect());
     }
 
     /// Puts glyphs where the program starts and ends. What comes after that is fuel.
@@ -576,7 +592,14 @@ impl Builder<'_> {
         self.pass(
             "find end",
             None,
-            vec![rule![program].ahead([more]), rule![program].run(0, end)],
+            [16, 4, 1]
+                .map(|count| {
+                    let row = std::iter::repeat_n(more.clone(), count);
+                    Rule::new(row).ahead([more.clone()]).consume()
+                })
+                .into_iter()
+                .chain([rule![program].run(0, end)])
+                .collect(),
         );
 
         let before = [self.lexer.out_of_fuel];
@@ -590,7 +613,14 @@ impl Builder<'_> {
         self.pass(
             "find start",
             None,
-            vec![rule![first].back([anything]), rule![first].run(0, start)],
+            [16, 4, 1]
+                .map(|count| {
+                    let row = std::iter::repeat_n(anything.clone(), count);
+                    Rule::new(row).back([anything.clone()]).consume()
+                })
+                .into_iter()
+                .chain([rule![first].run(0, start)])
+                .collect(),
         );
     }
 
@@ -774,23 +804,17 @@ impl Builder<'_> {
                     .iter()
                     .map(|&letter| {
                         let this = set![text.glyph(Role::Plain, letter), text.glyph(Role::Hole, letter)];
-                        let mut before = vec![word.clone(); place];
-                        let last = if place == 0 {
-                            this
-                        } else {
-                            before[place - 1] = this;
-                            word.clone()
-                        };
                         let [first, second] = letter_hash(letter, place);
-                        rule![last, hash, gap, check]
-                            .back(before)
+                        rule![this, hash, check]
                             .run(1, self.cells.add[first])
                             .run(1, wrap)
-                            .run(3, self.cells.add[second])
-                            .run(3, wrap)
+                            .run(2, self.cells.add[second])
+                            .run(2, wrap)
                     })
                     .collect();
-                self.gsub.rules(format!("letter {place}"), None, rules)
+                // from the letter itself, which picks the rule. The next hashes are always the ones of its name
+                self.gsub
+                    .rules(format!("letter {place}"), Some(set![hash, check]), rules)
             })
             .collect();
         let short = |role| self.text.some(role, |letter| LETTERS.contains(letter));
@@ -812,13 +836,14 @@ impl Builder<'_> {
                     .consume()
             })
             .collect();
-        rules.push(rule![word].ahead([word.clone()]));
+        rules.push(rule![word].ahead(vec![word.clone(); NAME_LETTERS]));
         for letters in (1..=NAME_LETTERS).rev() {
             if letters == 1 {
                 rules.push(rule![short].run(0, letter));
             }
-            let rule = rule![word].back(vec![word.clone(); letters - 1]).run(0, space);
-            rules.push(rule.run_all(0, places[..letters].iter().copied()));
+            let rule = Rule::new(vec![word.clone(); letters]).run(letters - 1, space);
+            let each = places[..letters].iter().enumerate();
+            rules.push(each.fold(rule, |rule, (place, &lookup)| rule.run(letters - 1 - place, lookup)));
         }
         self.pass("names", None, rules);
     }
@@ -892,14 +917,17 @@ impl Builder<'_> {
         let numbers: Vec<Lookup> = (1..STRINGS)
             .map(|number| self.gsub.replace("piece number", [(pieces.at(0), [pieces.at(number)])]))
             .collect();
+        // forwards, so that the number that is known already picks the rule
+        let count_on = self.gsub.declare("number pieces");
         let rules = (1..STRINGS).map(|number| {
-            rule![pieces.at(0)]
-                .back([pieces.at(number - 1).into()])
-                .run(0, numbers[number - 1])
+            rule![pieces.at(number - 1), first]
+                .run(1, numbers[number - 1])
+                .run(1, count_on)
         });
-        let last = rule![first].back([pieces.at(STRINGS - 1).into()]).run(0, refuse);
-        let rules = rules.chain([last]).collect();
-        self.pass("number pieces", Some(pieces.into()), rules);
+        let last = rule![pieces.at(STRINGS - 1), first].run(1, refuse);
+        self.gsub
+            .define(count_on, Some(pieces.into()), rules.chain([last]).collect());
+        self.gsub.pass(count_on);
     }
 
     /// Holes that say how wide they are, or that show strings in quotes.

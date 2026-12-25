@@ -7,6 +7,9 @@
 //! Strings are still where they were typed. Printing one leaves a reference, which gets as many slots as the string has
 //! characters. Then every character of the string goes into the first free slot of each reference. That adds no glyphs,
 //! which matters because lookups lose their place when they add glyphs far ahead of where they are.
+//!
+//! The rest of the program can be between a string and the output, and HarfBuzz charges for all of it on every trip. So
+//! each string that was printed is first copied to a stage right before the output, and goes to its references from there.
 
 use crate::cells::{Cells, FALSE, Panic, STRING, STRINGS, TOP_ZERO, TRUE, UNIT, panic_index};
 use crate::glyphs::{Family, Glyphs};
@@ -38,7 +41,7 @@ const DEEPEST: usize = 64;
 /// HarfBuzz ends a rule that adds this many glyphs, and with that the sweep.
 const MOST_PER_SWEEP: usize = 64;
 const _: () = assert!(
-    SWEEPS * MOST_PER_SWEEP / AT_ONCE[0] + 2 + 2 + 5 < DEEPEST,
+    SWEEPS * MOST_PER_SWEEP / AT_ONCE[0] + 2 + 3 + 5 < DEEPEST,
     "programs can print a string too often"
 );
 /// How many blocks of text are counted at once.
@@ -76,10 +79,59 @@ struct Builder<'a> {
     lengths: Family,
     front: Family,
     slot: Family,
+    stage: Stage,
     /// How many blocks of characters there were so far, and how many characters are left after those.
     blocks: Family,
     rest: Family,
     far_left: Family,
+}
+
+/// Where strings are on the way to the output.
+#[derive(Clone, Copy)]
+struct Stage {
+    /// Comes after everything on the stage.
+    end: Glyph,
+    /// A string on the stage, before and after it is known how long it is.
+    taken: Family,
+    sized: Family,
+    /// The same as in the output, and what comes before them.
+    start: Family,
+    front: Family,
+    slot: Family,
+    characters: Family,
+    /// Takes the place of a piece of the program that is on the stage, while its length is known and after that.
+    found: Glyph,
+    wanted: Family,
+}
+
+impl Stage {
+    fn new(glyphs: &mut Glyphs, characters: usize) -> Self {
+        Self {
+            end: glyphs.mark("end of stage"),
+            taken: glyphs.marks("string on stage", STRINGS),
+            sized: glyphs.marks("sized on stage", STRINGS * (LONGEST + 1)),
+            start: glyphs.marks("start on stage", STRINGS),
+            front: glyphs.marks("next slot on stage", STRINGS),
+            slot: glyphs.marks("slot on stage", STRINGS),
+            characters: glyphs.marks("on stage", characters),
+            found: glyphs.mark("piece on stage"),
+            wanted: glyphs.marks("wanted piece", STRINGS),
+        }
+    }
+
+    fn all(&self) -> Set {
+        set![
+            self.end,
+            self.taken,
+            self.sized,
+            self.start,
+            self.front,
+            self.slot,
+            self.characters,
+            self.found,
+            self.wanted
+        ]
+    }
 }
 
 impl Output {
@@ -122,6 +174,7 @@ impl Output {
             lengths: glyphs.marks("length", LONGEST + 1),
             front: glyphs.marks("next slot", STRINGS),
             slot: glyphs.marks("slot", STRINGS),
+            stage: Stage::new(glyphs, text.list().len()),
             blocks: glyphs.marks("block of text", BLOCKS + 1),
             rest: glyphs.marks("rest of text", LEFTS + 1),
             far_left: glyphs.marks("far left", BLOCKS + 1),
@@ -139,7 +192,11 @@ impl Output {
             builder.rest,
             builder.far_left,
             builder.lengths,
-            builder.lexer.pieces
+            builder.lexer.pieces,
+            builder.hidden,
+            builder.stage.taken,
+            builder.stage.characters,
+            builder.stage.wanted
         ];
         Self {
             addable,
@@ -252,8 +309,13 @@ impl Builder<'_> {
             steps.extend((!count.is_multiple_of(DROPS)).then(|| drops.at(count % DROPS)));
             steps
         };
-        let whole: Vec<_> = (0..MAX_LINES).map(|count| (lines.at(count), down(count))).collect();
-        let open = (0..MAX_LINES).map(|count| (lines.at(count), [down(count + 1), vec![line]].concat()));
+        let stage = [self.stage.end];
+        let whole = (0..MAX_LINES).map(|count| (lines.at(count), [&stage, down(count).as_slice()].concat()));
+        let whole: Vec<_> = whole.collect();
+        let open = (0..MAX_LINES).map(|count| {
+            let steps = down(count + 1);
+            (lines.at(count), [&stage, steps.as_slice(), &[line]].concat())
+        });
         let open: Vec<_> = open.collect();
         let whole = self.gsub.replace("down to last line", whole);
         let open = self.gsub.replace("down to open line", open);
@@ -269,7 +331,7 @@ impl Builder<'_> {
     ///
     /// What happens to a few references does not depend on the string, because the filter only shows its own. So that is
     /// one big table for all of them, and only going on after those needs one for each string.
-    fn at_references(&mut self, name: &str, wanted: Family, entries: &[(Glyph, Set, bool, Lookup)]) -> Vec<Lookup> {
+    fn at_references(&mut self, name: &str, wanted: Family, entries: &[(Set, Set, bool, Vec<Lookup>)]) -> Vec<Lookup> {
         let any: Set = wanted.into();
         let stop = Set::from(self.output.stop);
         let row = |first: &[Set], count: usize| {
@@ -281,90 +343,150 @@ impl Builder<'_> {
             std::iter::once(done.clone()).chain(slot).collect::<Vec<_>>()
         };
 
-        let mut some = Vec::new();
-        for (start, done, is_followed, action) in entries {
-            for first in [vec![Set::from(*start)], after(done, *is_followed)] {
+        // HarfBuzz goes to the first two references once more before it tries more than four rules, so these are apart
+        let [mut few, mut many] = [Vec::new(), Vec::new()];
+        for (start, done, is_followed, actions) in entries {
+            for first in [vec![start.clone()], after(done, *is_followed)] {
                 let rule = |count: usize| {
                     let positions = (first.len()..first.len() + count).rev();
-                    positions.fold(row(&first, count), |rule, position| rule.run(position, *action))
+                    positions.fold(row(&first, count), |rule, position| {
+                        rule.run_all(position, actions.iter().copied())
+                    })
                 };
-                some.extend((1..=FEW).map(|count| rule(count).ahead([stop.clone()])));
-                some.extend(AT_ONCE.map(rule));
+                few.extend((1..=FEW).map(|count| rule(count).ahead([stop.clone()])));
+                many.extend(AT_ONCE.map(rule));
             }
         }
 
-        let starts: Set = entries.iter().map(|(start, ..)| *start).collect();
+        let starts = Set::all(entries.iter().map(|(start, ..)| start));
         let done = Set::all(entries.iter().map(|(_, done, ..)| done));
         let is_followed = entries.iter().any(|(_, _, is_followed, _)| *is_followed);
         let firsts = [vec![starts], after(&done, is_followed)];
         (0..STRINGS)
             .map(|string| {
                 let filter = set![wanted.at(string), stop];
-                let some = self
-                    .gsub
-                    .rules(format!("{name} at some"), Some(filter.clone()), some.clone());
-                let lookup = self.gsub.declare(name);
+                let mut at = |which: &str, rules: &[Rule]| {
+                    self.gsub
+                        .rules(format!("{name} at {which}"), Some(filter.clone()), rules.to_vec())
+                };
+                let [few, many] = [at("few", &few), at("many", &many)];
+                let rest = || firsts.iter().map(|first| rule![first[0]].run(0, few));
+                // this runs itself, and there is no room for another lookup in between
+                let more = self.gsub.declare(format!("{name} at more"));
                 // slots that follow the ones that are done have moved nothing, so the last one is still where it was
-                let mut rules: Vec<Rule> = firsts
+                let rules = firsts.iter().flat_map(|first| {
+                    AT_ONCE.map(|count| row(first, count).run(0, many).run(first.len() + count - 1, more))
+                });
+                self.gsub
+                    .define(more, Some(filter.clone()), rules.chain(rest()).collect());
+
+                // most strings are printed a few times, and then one look at the output is enough to know
+                let rules = firsts
                     .iter()
-                    .flat_map(|first| {
-                        AT_ONCE.map(|count| row(first, count).run(0, some).run(first.len() + count - 1, lookup))
-                    })
-                    .collect();
-                rules.extend(firsts.iter().map(|first| rule![first[0]].run(0, some)));
-                self.gsub.define(lookup, Some(filter), rules);
-                lookup
+                    .map(|first| row(first, FEW + 1).run(0, more))
+                    .chain(rest());
+                self.gsub.rules(name, Some(filter), rules.collect())
             })
             .collect()
     }
 
-    /// Gives each reference to a string as many slots as the string has characters.
-    fn sizes(&mut self) {
-        let (references, pieces) = (self.references(), self.lexer.pieces);
-        let (sized, lengths) = (self.sized, self.lengths);
-        let mut entries = Vec::new();
-        let measured = pieces.iter().map(|piece| (piece, [lengths.at(0)]));
-        let to_length = self.gsub.replace("measured", measured.collect::<Vec<_>>());
-        for length in 1..=LONGEST {
-            let first = sized.at(length * STRINGS);
-            let distance = i32::from(first) - i32::from(references.at(0));
-            let size = self.gsub.shift("size", vec![(references.into(), distance)]);
-            entries.push((
-                lengths.at(length),
-                sized.range(length * STRINGS..(length + 1) * STRINGS),
-                false,
-                size,
-            ));
-        }
-        let give = self.at_references("sizes", references, &entries);
-        let back = lengths.iter().map(|glyph| (glyph, [pieces.at(0)]));
-        let back = self.gsub.replace("not measured", back.collect::<Vec<_>>());
-
+    /// Rules that start at a piece of a string in the program, for every length it can have.
+    fn at_pieces(&self, pieces: Family, mut rule: impl FnMut(Rule, usize, usize) -> Rule) -> Vec<Rule> {
         let inside = set![self.text.all(Role::Text), self.text.all(Role::Escape)];
         let mut rules = Vec::new();
         for length in (1..=LONGEST).rev() {
             for (string, piece) in pieces.iter().enumerate() {
                 let row = std::iter::once(piece.into()).chain(std::iter::repeat_n(inside.clone(), length));
-                let rule = Rule::new(row)
-                    .run(0, to_length)
-                    .run(0, self.cells.add[length])
-                    .run(0, give[string])
-                    .run(0, back)
-                    .run(0, self.cells.add[string]);
-                rules.push(rule);
+                rules.push(rule(Rule::new(row), string, length));
             }
         }
+        rules
+    }
+
+    /// Gives each reference to a string as many slots as the string has characters.
+    fn sizes(&mut self) {
+        let (references, pieces) = (self.references(), self.lexer.pieces);
+        let (sized, lengths, stage) = (self.sized, self.lengths, self.stage);
+        let row = |family: Family, length: usize| family.part(length * STRINGS..(length + 1) * STRINGS);
+        let size: Vec<Lookup> = (0..=LONGEST)
+            .map(|length| {
+                let shifts = [
+                    (references, row(sized, length)),
+                    (stage.taken, row(stage.sized, length)),
+                ];
+                let shifts = shifts.map(|(from, to)| (from.into(), from.distance_to(to)));
+                self.gsub.shift("size", shifts.into())
+            })
+            .collect();
+
+        // only strings that were printed go on the stage
+        let space = self.insert_before("space on stage", stage.end, stage.taken.at(0));
+        let found = lengths.iter().map(|glyph| (glyph, [stage.found]));
+        let found = self.gsub.replace("found", found.collect::<Vec<_>>());
+        let to_stage: Vec<Lookup> = (0..STRINGS)
+            .map(|string| {
+                let reference = references.at(string);
+                let number = (string > 0).then(|| self.cells.add[string]);
+                let rules = (1..=LONGEST).map(|length| {
+                    rule![lengths.at(length), stage.end, reference]
+                        .run(1, space)
+                        .run_all(1, number)
+                        .run(1, size[length])
+                        .run(0, found)
+                });
+                let filter = set![stage.end, reference];
+                self.gsub.rules("to stage", Some(filter), rules.collect())
+            })
+            .collect();
+
+        let measured = pieces.iter().map(|piece| (piece, [lengths.at(0)]));
+        let to_length = self.gsub.replace("measured", measured.collect::<Vec<_>>());
+        let back = lengths.iter().map(|glyph| (glyph, [pieces.at(0)]));
+        let back = back.chain([(stage.found, [stage.wanted.at(0)])]);
+        let back = self.gsub.replace("not measured", back.collect::<Vec<_>>());
+        let rules = self.at_pieces(pieces, |rule, string, length| {
+            rule.run(0, to_length)
+                .run(0, self.cells.add[length])
+                .run(0, to_stage[string])
+                .run(0, back)
+                .run_all(0, (string > 0).then(|| self.cells.add[string]))
+        });
         self.pass("measure strings", None, rules);
+
+        let entries: Vec<_> = (1..=LONGEST)
+            .map(|length| {
+                let [start, done] = [stage.sized, sized].map(|family| Set::from(row(family, length)));
+                (start, done, false, vec![size[length]])
+            })
+            .collect();
+        let give = self.at_references("sizes", references, &entries);
+        let rules = give.iter().enumerate().map(|(string, &give)| {
+            let start: Set = (1..=LONGEST)
+                .map(|length| row(stage.sized, length).at(string))
+                .collect();
+            rule![start].run(0, give)
+        });
+        let rules = rules.collect();
+        self.pass("sizes of references", None, rules);
         self.marks();
 
         let mut slots = Vec::new();
         for length in 1..=LONGEST {
             for string in 0..STRINGS {
-                let row = [vec![self.front.at(string)], vec![self.slot.at(string); length]].concat();
-                slots.push((sized.at(length * STRINGS + string), row));
+                let slots_of = |front: Family, slot: Family| [vec![front.at(string)], vec![slot.at(string); length]];
+                slots.push((row(sized, length).at(string), slots_of(self.front, self.slot).concat()));
+                let on_stage = slots_of(stage.front, stage.slot).concat();
+                slots.push((
+                    row(stage.sized, length).at(string),
+                    [&[stage.start.at(string)], on_stage.as_slice()].concat(),
+                ));
             }
         }
         self.change("slots", slots);
+    }
+
+    fn insert_before(&mut self, name: &str, at: Glyph, inserted: Glyph) -> Lookup {
+        self.gsub.replace(name, [(at, [inserted, at])])
     }
 
     /// The glyph for a character of the output.
@@ -491,37 +613,81 @@ impl Builder<'_> {
     }
 
     fn strings(&mut self) {
-        let (front, slot, pieces) = (self.front, self.slot, self.lexer.pieces);
+        let (front, slot, stage) = (self.front, self.slot, self.stage);
+        self.characters_to_stage();
+
         let printed = self.hidden;
         let to_front = self
             .gsub
             .shift("next slot", vec![(slot.into(), slot.distance_to(front))]);
-        let entries: Vec<_> = self
-            .text
-            .family(Role::Text)
+        // the adders are there anyway, and lookups are what the font has the least room for
+        let blank = self.gsub.replace(
+            "fill slot",
+            front.iter().map(|glyph| (glyph, [printed.at(0)])).collect::<Vec<_>>(),
+        );
+        let fill = rule![front, slot].run(1, to_front).run(0, blank);
+        let fill = self.gsub.rules("fill", None, vec![fill]);
+        let entries: Vec<_> = stage
+            .characters
             .iter()
             .zip(printed.iter())
-            .map(|(from, to)| {
-                let fill = front.iter().map(|glyph| (glyph, [to])).collect::<Vec<_>>();
-                let fill = self.gsub.replace("fill slot", fill);
-                let fill = self
-                    .gsub
-                    .rules("fill", None, vec![rule![front, slot].run(1, to_front).run(0, fill)]);
-                (from, Set::from(to), true, fill)
+            .enumerate()
+            .map(|(index, (from, to))| {
+                let add = (index > 0).then(|| self.cells.add[index]);
+                let actions = std::iter::once(fill).chain(add).collect();
+                (Set::from(from), Set::from(to), true, actions)
             })
             .collect();
         let copy = self.at_references("copy character", front, &entries);
 
-        let inside = set![self.text.all(Role::Text), self.text.all(Role::Escape)];
         let mut rules = Vec::new();
         for length in (1..=LONGEST).rev() {
-            for (string, piece) in pieces.iter().enumerate() {
-                let row = std::iter::once(piece.into()).chain(std::iter::repeat_n(inside.clone(), length));
+            for (string, start) in stage.start.iter().enumerate() {
+                let row = std::iter::once(start.into()).chain(std::iter::repeat_n(stage.characters.into(), length));
                 let rule = (1..=length).fold(Rule::new(row), |rule, position| rule.run(position, copy[string]));
                 rules.push(rule);
             }
         }
         self.pass("copy strings", None, rules);
+    }
+
+    /// Puts the characters of strings that were printed on the stage.
+    fn characters_to_stage(&mut self) {
+        let Stage {
+            front,
+            slot,
+            characters,
+            wanted,
+            ..
+        } = self.stage;
+        let to_front = self
+            .gsub
+            .shift("next slot on stage", vec![(slot.into(), slot.distance_to(front))]);
+        let blank = front.iter().map(|glyph| (glyph, [characters.at(0)]));
+        let blank = self.gsub.replace("fill slot on stage", blank.collect::<Vec<_>>());
+        let rules: Vec<Rule> = self
+            .text
+            .family(Role::Text)
+            .iter()
+            .enumerate()
+            .map(|(index, from)| {
+                rule![from, front, slot]
+                    .run(2, to_front)
+                    .run(1, blank)
+                    .run_all(1, (index > 0).then(|| self.cells.add[index]))
+            })
+            .collect();
+        let copy: Vec<Lookup> = (0..STRINGS)
+            .map(|string| {
+                let filter = set![front.at(string), slot.at(string)];
+                self.gsub.rules("character to stage", Some(filter), rules.clone())
+            })
+            .collect();
+
+        let rules = self.at_pieces(wanted, |rule, string, length| {
+            (1..=length).fold(rule, |rule, position| rule.run(position, copy[string]))
+        });
+        self.pass("strings to stage", None, rules);
     }
 
     /// Numbers and other values become characters.
@@ -560,7 +726,8 @@ impl Builder<'_> {
             self.lexer.out_of_fuel,
             self.lexer.pieces,
             self.front,
-            self.slot
+            self.slot,
+            self.stage.all()
         ];
         entries.extend(gone.iter().map(|glyph| (glyph, vec![])));
 

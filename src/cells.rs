@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use crate::glyphs::{Family, Glyphs};
 use crate::otl::{Gsub, Lookup, Rule};
 use crate::set::{Glyph, Set};
+use crate::vm::{LABELS_BLOCK, Marks};
 use crate::{rule, set};
 
 pub const STRINGS: usize = 24;
@@ -76,7 +77,10 @@ impl Op {
 }
 
 /// Where the numbers of variables and of the output start, which is after the blocks of the instructions that run.
-const NUMBERS_BLOCK: usize = 51;
+const NUMBERS_BLOCK: usize = 53;
+
+/// How many values one lookup copies.
+const COPY_BLOCK: usize = 40;
 
 /// What a program can stop with while it runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -195,10 +199,17 @@ pub struct Cells {
     /// The accumulator, with room for one sum in each group.
     pub acc: Value,
     /// The right-hand side of an operation, right before the accumulator. It is 0 while there is none. The lookups that
-    /// operate take it as a variable, which the ones in `operand_ops` turn it into.
+    /// operate take it like a variable.
     pub operand: Family,
+    /// Values in the program that fit in one glyph. They are apart from the ones of variables, so that a search for a
+    /// variable does not see them.
+    pub literal: Family,
     /// What was printed.
     pub out: Value,
+    /// Searches for something before the output end here.
+    pub wall: Glyph,
+    /// What the machine looks for, which has to be next to the accumulator.
+    pub marks: Marks,
     /// Always right before the accumulator.
     pub acc_head: Glyph,
     /// Appears when the program has to stop, and nothing past it runs.
@@ -247,6 +258,12 @@ pub(crate) enum Amount {
 
 impl Cells {
     pub fn new(glyphs: &mut Glyphs, gsub: &mut Gsub) -> Self {
+        glyphs.skip_to_block(LABELS_BLOCK, 2 + Panic::ALL.len() + Marks::BEFORE_LABELS);
+        let wall = glyphs.mark("wall");
+        let acc_head = glyphs.mark("acc");
+        let panics = glyphs.marks("panic", Panic::ALL.len());
+        let marks = Marks::new(glyphs);
+        let literal = glyphs.marks("literal", 1000 + SPECIALS);
         glyphs.skip_to_block(NUMBERS_BLOCK, 0);
         let var = Value::new(glyphs, "var", 1000);
         let acc = Value::new(glyphs, "acc", 2000);
@@ -257,8 +274,6 @@ impl Cells {
         let sum = glyphs.marks("sum", 2000);
         let high = [glyphs.marks("high group 0", 2000), glyphs.marks("high group 1", 2000)];
         let signs = glyphs.marks("negative side", 2);
-        let acc_head = glyphs.mark("acc");
-        let panics = glyphs.marks("panic", Panic::ALL.len());
 
         let add = (0..=1000).map(|value| gsub.declare(format!("+{value}"))).collect();
         let add_top = (0..TOPS)
@@ -281,7 +296,10 @@ impl Cells {
             var,
             acc,
             operand,
+            literal,
             out,
+            wall,
+            marks,
             acc_head,
             panics,
             load: delete,
@@ -342,12 +360,27 @@ impl Cells {
         self.acc.first()
     }
 
+    /// The small numbers in a range where they can be the right-hand side of an operation.
+    pub(crate) fn right(&self, range: std::ops::Range<usize>) -> Set {
+        set![self.var.small.range(range.clone()), self.operand.range(range)]
+    }
+
+    /// Everything that the right-hand side of an operation can start with.
+    pub(crate) fn right_first(&self) -> Set {
+        set![self.var.first(), self.operand]
+    }
+
+    /// Runs the lookup that adds a value, unless there is nothing to add.
+    fn plus(&self, rule: Rule, position: usize, value: usize) -> Rule {
+        rule.run_all(position, (value > 0).then(|| self.add[value]))
+    }
+
     /// Adds the value of a glyph to the next one that the filter lets through.
     ///
     /// Only the filters differ, so all of these share one big table.
     pub(crate) fn add_to_next(&self, gsub: &mut Gsub, name: &str, filter: impl Into<Set>, amount: Amount) -> Lookup {
         let (var, out) = (self.var, self.out);
-        let mut from = vec![var.small, self.digit, out.small];
+        let mut from = vec![var.small, self.operand, self.literal, self.digit, out.small];
         from.extend(var.groups);
         from.extend(out.groups);
         let to = set![
@@ -365,6 +398,7 @@ impl Cells {
                 Amount::Value => value,
                 Amount::From(whole) => whole - value,
             };
+            // even for 0, because a rule that does nothing would make the whole table a kind that starts slowly
             rule![from, to].run(1, self.add[amount])
         });
         gsub.rules(name, Some(filter.into()), rules.collect())
@@ -373,8 +407,8 @@ impl Cells {
     /// Rules that copy a value to a zero before it. `pattern` makes a rule that starts at the zero, and sees the value if it
     /// is in a set. `first` runs before any of that.
     ///
-    /// Only the glyph that comes first can pick one of many rules, and that is not the value. So these go through ten rules
-    /// for each decimal digit, and most values have only one of those.
+    /// Only the glyph that comes first can pick one of many rules, and that is not the value. So one lookup picks the block
+    /// that the value is in, and one for that block picks the value.
     pub(crate) fn copy_back(
         &self,
         gsub: &mut Gsub,
@@ -383,17 +417,18 @@ impl Cells {
         pattern: &dyn Fn(Set) -> Rule,
         first: Option<Lookup>,
     ) -> Vec<Rule> {
-        let digits = [100, 10, 1].map(|unit| {
-            let rules = (0..10).map(|digit| {
-                let values = (0..1000).filter(|value| value / unit % 10 == digit);
-                let rule = pattern(values.map(|value| from.at(value)).collect());
-                rule.run_all(0, (digit > 0).then(|| self.add[digit * unit]))
-            });
-            gsub.rules("copy digit", filter.cloned(), rules.collect())
+        let blocks = (0..1000).step_by(COPY_BLOCK).map(|start| {
+            let values = start.max(1)..(start + COPY_BLOCK).min(1000);
+            let rules = values
+                .clone()
+                .map(|value| pattern(from.at(value).into()).run(0, self.add[value]));
+            let copy = gsub.rules("copy value", filter.cloned(), rules.collect());
+            pattern(from.range(values)).run_all(0, first).run(0, copy)
         });
-        let one_digit = pattern(from.range(1..10)).run_all(0, first).run(0, digits[2]);
-        let more = pattern(from.range(10..1000)).run_all(0, first).run_all(0, digits);
-        vec![pattern(from.at(0).into()).run_all(0, first), one_digit, more]
+        let blocks: Vec<Rule> = blocks.collect();
+        std::iter::once(pattern(from.at(0).into()).run_all(0, first))
+            .chain(blocks)
+            .collect()
     }
 
     /// Makes a glyph look like a digit, which [`Cells::add_to_next`] knows, and back.
@@ -522,7 +557,7 @@ impl Cells {
             to_acc.clone(),
             (0..SPECIALS)
                 .flat_map(|special| {
-                    let from = var.special(special);
+                    let from = set![var.special(special), self.literal.at(1000 + special)];
                     [
                         rule![from, acc.small].run(1, specials[special]),
                         rule![from, acc.top].run(1, collapse).run(1, specials[special]),
@@ -576,13 +611,14 @@ impl Cells {
         );
         let mut rules: Vec<Rule> = (0..1000)
             .map(|value| {
-                rule![var.small.at(value), any_small]
-                    .run(1, zero)
-                    .run(1, self.add[value])
+                let from = set![var.small.at(value), self.literal.at(value)];
+                self.plus(rule![from, any_small].run(1, zero), 1, value)
             })
             .collect();
-        rules.push(rule![var.number(), acc.top].run(1, collapse).run(0, add_small));
-        rules.push(rule![var.any_special()].run(0, load_special));
+        let number = set![var.number(), self.literal.range(0..1000)];
+        let special = set![var.any_special(), self.literal.range(1000..1000 + SPECIALS)];
+        rules.push(rule![number, acc.top].run(1, collapse).run(0, add_small));
+        rules.push(rule![special].run(0, load_special));
         rules.push(rule![var.top].run(0, load_wide));
         self.load = gsub.rules("load", to_acc.clone(), rules);
         self.collapse = collapse;
@@ -710,7 +746,7 @@ impl Cells {
         let not_a_number = gsub.rules(
             "check types",
             to_head.clone(),
-            vec![rule![set![var.top, var.small], head.clone(), acc.any_special()].run(1, mismatch)],
+            vec![rule![self.right_first(), head.clone(), acc.any_special()].run(1, mismatch)],
         );
         let wide_only = |gsub: &mut Gsub, name: &str, parts: [Lookup; 4], then: Lookup| {
             let run = Rule::new(wide_var.clone())
@@ -734,7 +770,7 @@ impl Cells {
 
         // small with small is one step; small with wide borrows or carries through the other groups
         let small_to_wide = |gsub: &mut Gsub, name: &str, is_subtraction: bool, settle: Lookup| {
-            let rule = Rule::new(std::iter::once(var.small.into()).chain(wide_acc.clone()));
+            let rule = Rule::new(std::iter::once(self.right(0..1000)).chain(wide_acc.clone()));
             let rule = if is_subtraction {
                 rule.run(0, subtract_groups[0])
                     .run(4, self.add[999])
@@ -755,10 +791,14 @@ impl Cells {
                 Amount::From(whole) => self.add[whole - value],
             };
             let mut rules: Vec<Rule> = (0..1000)
-                .map(|value| rule![var.small.at(value), acc.number()].run(1, add(value)).run(1, fix))
+                .map(|value| {
+                    rule![self.right(value..value + 1), acc.number()]
+                        .run(1, add(value))
+                        .run(1, fix)
+                })
                 .collect();
-            rules.push(rule![var.number(), acc.top].run(0, to_wide));
-            rules.push(rule![var.number(), acc.any_special()].run(0, not_a_number));
+            rules.push(rule![self.right(0..1000), acc.top].run(0, to_wide));
+            rules.push(rule![self.right(0..1000), acc.any_special()].run(0, not_a_number));
             rules
         };
         let dispatch = |gsub: &mut Gsub, name: &str, mut rules: Vec<Rule>, special: Lookup, wide: Lookup| {
@@ -982,16 +1022,15 @@ impl Cells {
 }
 
 impl Cells {
-    /// Operations with the operand, which is a variable while they run.
+    /// Operations with the operand, which is 0 again after them.
     fn add_operand(&mut self, gsub: &mut Gsub) {
-        let (operand, small) = (self.operand, self.var.small);
-        let to_var = gsub.shift("operand to var", vec![(operand.into(), operand.distance_to(small))]);
-        let reset = gsub.replace("no operand", (0..1000).map(|value| (small.at(value), [operand.at(0)])));
+        let operand = self.operand;
+        let reset = gsub.replace("no operand", operand.iter().map(|glyph| (glyph, [operand.at(0)])));
         self.operand_ops = self
             .ops
             .iter()
             .map(|(&op, &lookup)| {
-                let rule = rule![operand].run(0, to_var).run(0, lookup).run(0, reset);
+                let rule = rule![operand].run(0, lookup).run(0, reset);
                 (op, gsub.rules(format!("{op:?} with operand"), None, vec![rule]))
             })
             .collect();

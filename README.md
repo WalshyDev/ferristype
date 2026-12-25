@@ -70,25 +70,41 @@ HarfBuzz stops after a number of operations that depends on how long the line is
 
 ## Speed
 
-The programs are the ones Moonotype measures itself with, in both languages. Fuel is the operations a program takes, in characters of 4,096. Time is how long HarfBuzz takes to lay out the line, on an Apple silicon Mac. Ferristype and Moonotype 1.5.0 were measured in turns by the same build of HarfBuzz 15.1, and these are the middle of 51 runs.
+Every program is there in both languages. Fuel is the operations a program takes, in characters of 4,096. Time is how long HarfBuzz takes to lay out the line, on an Apple silicon Mac. Ferristype and Moonotype 1.6.0 were measured in turns by the same build of HarfBuzz 15.1, and these are the middle of 51 runs. They move by a few percent from one time to the next.
+
+These are the programs Moonotype measures itself with. It has a fast path for simple programs like them, and is a little quicker at some:
 
 | Program | Ferristype fuel | Ferristype time | Moonotype fuel | Moonotype time |
 | --- | --- | --- | --- | --- |
-| squares of 1 to 5 | 3 | 0.09 ms | 7 | 0.21 ms |
-| FizzBuzz to 15 | 17 | 0.31 ms | 21 | 0.42 ms |
-| Fibonacci below 1,000 | 9 | 0.26 ms | 14 | 0.43 ms |
-| primes up to 20 | 26 | 0.52 ms | 53 | 1.25 ms |
-| factorial of 10, recursive | 13 | 0.24 ms | 19 | 0.48 ms |
-| sorting 5 numbers | 23 | 0.40 ms | 32 | 0.69 ms |
-| Collatz steps from 27 (111 of them) | 46 | 1.07 ms | 63 | 1.72 ms |
+| squares of 1 to 5 | 3 | 81 µs | 3 | 76 µs |
+| FizzBuzz to 15 | 13 | 263 µs | 15 | 242 µs |
+| Fibonacci below 1,000 | 8 | 221 µs | 6 | 178 µs |
+| primes up to 20 | 24 | 402 µs | 20 | 457 µs |
+| factorial of 10, recursive | 12 | 190 µs | 8 | 206 µs |
+| sorting 5 numbers | 22 | 331 µs | 17 | 329 µs |
+| Collatz steps from 27 (111 of them) | 36 | 793 µs | 19 | 627 µs |
 
-Ferristype is also the smaller download: 440 KiB, where Moonotype is 499 KiB.
+These are some others that we picked, and most of them do something that its fast path does not know:
+
+| Program | Ferristype fuel | Ferristype time | Moonotype fuel | Moonotype time |
+| --- | --- | --- | --- | --- |
+| sum of digits | 9 | 203 µs | 40 | 1,073 µs |
+| greatest common divisor, recursive | 16 | 290 µs | 98 | 1,686 µs |
+| ninth Fibonacci number, recursive | 89 | 996 µs | 458 | 8,160 µs |
+| 7 to the power of 77, modulo 1,009 | 22 | 488 µs | 98 | 2,246 µs |
+| numbers with six digits | 13 | 270 µs | 61 | 1,662 µs |
+| conditions with `&&` and `\|\|` | 25 | 416 µs | 136 | 4,185 µs |
+| Pythagorean triples below 14 | 369 | 4,591 µs | 2146 | 49,402 µs |
+| squares of odd numbers below 60 | 34 | 658 µs | 155 | 5,097 µs |
+| no loops | 8 | 168 µs | 11 | 283 µs |
+
+Ferristype is also the smaller download: 449 KiB, where Moonotype is 628 KiB.
 
 ## How it works
 
 1. **Lexer.** Characters combine into tokens. Each name becomes two hashes, one letter at a time, and gets a number from a table that grows as new names appear.
 2. **Compiler.** The tokens move to the end of the line, where one pass after another turns them into instructions for a small machine: parentheses get a depth, operators find the end of their right side, and blocks become jumps to labels.
-3. **Machine.** After the instructions come the variables, an accumulator and the output. One instruction at a time is *hot*. Its rule does the work, cools it down and heats the next one, so a whole loop body runs in one go. Common statements, such as `n /= 2` and `if a < b`, are one instruction. HarfBuzz only allows 64 nested calls, so a jump back pauses the machine, and a few lookups that call each other start it again, up to 1,296 times in a pass.
+3. **Machine.** After the instructions come the variables, an accumulator and the output. One instruction at a time is *hot*. Its rule does the work and then runs the one after it, so a whole loop body runs in one go. Common statements, such as `n /= 2` and `if a < b`, are one instruction. HarfBuzz only allows 64 nested calls, so a jump back pauses the machine, and a few lookups that call each other start it again, up to 1,296 times in a pass.
 4. **Numbers.** A number below 1,000 is one glyph, and other numbers are four glyphs in base 1,000. Adding is one substitution, most multiplications are a table lookup, and overflow panics as it should.
 5. **Output.** The program is deleted, printed values become letters, and anchors place them under the start of the line.
 
