@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::cargo::{Cargo, LETTERS};
 use crate::cells::{Amount, Cells, FALSE, STRINGS, TOP_ZERO, TRUE};
 use crate::glyphs::{Family, Glyphs};
 use crate::otl::{Gsub, Lookup, Rule};
@@ -95,7 +96,7 @@ pub enum Token {
     Wrong,
 }
 
-const WORDS: [(&str, Role, Token); 40] = [
+pub const WORDS: [(&str, Role, Token); 40] = [
     ("let", Role::Keyword, Token::Let),
     ("const", Role::Keyword, Token::Let),
     ("mut", Role::Keyword, Token::Mut),
@@ -140,7 +141,7 @@ const WORDS: [(&str, Role, Token); 40] = [
 ];
 
 /// Words that only mean something after a dot. They can be names anywhere else.
-const METHODS: [(&str, Token); 5] = [
+pub const METHODS: [(&str, Token); 5] = [
     ("len", Token::Length),
     ("push", Token::Push),
     ("swap", Token::Swap),
@@ -149,7 +150,7 @@ const METHODS: [(&str, Token); 5] = [
 ];
 
 /// Longer ones come before the ones they start with.
-const SYMBOLS: [(&str, Token); 42] = [
+pub const SYMBOLS: [(&str, Token); 42] = [
     ("..=", Token::RangeInclusive),
     ("..", Token::Range),
     ("==", Token::Eq),
@@ -195,6 +196,7 @@ const SYMBOLS: [(&str, Token); 42] = [
 ];
 
 pub struct Lexer {
+    cargo: Cargo,
     /// Tokens in the text, and the ones the compiler gets.
     raw: Family,
     tokens: Family,
@@ -257,8 +259,8 @@ struct Builder<'a> {
 
 impl Lexer {
     pub fn new(glyphs: &mut Glyphs, gsub: &mut Gsub, cells: &Cells, text: &Text, entry: Glyph) -> Self {
-        let raw = glyphs.marks("raw token", Token::Wrong as usize + 1);
-        let tokens = glyphs.marks("token", Token::Wrong as usize + 1);
+        let cargo = Cargo::new(glyphs);
+        let [raw, tokens] = cargo.tokens();
         let names = glyphs.marks("name", NAMES);
         let piece_tokens = glyphs.marks("piece token", STRINGS);
         let hash = glyphs.marks("hash", 2000);
@@ -274,7 +276,7 @@ impl Lexer {
             fresh: [glyphs.mark("fresh hash"), glyphs.mark("fresh second hash")],
         };
         let addable = set![
-            tokens,
+            cargo.addable(),
             names,
             piece_tokens,
             hash.range(0..1000),
@@ -283,6 +285,7 @@ impl Lexer {
             known.check
         ];
         let lexer = Self {
+            cargo,
             raw,
             tokens,
             names,
@@ -312,6 +315,7 @@ impl Lexer {
         builder.symbols();
         builder.strings();
         builder.kinds();
+        builder.pack();
         builder.gather();
         builder.lexer
     }
@@ -328,7 +332,7 @@ impl Lexer {
             known.start,
             known.count
         ];
-        set![parts, known.fresh[0], known.fresh[1]]
+        set![parts, self.cargo.known_letters(), known.fresh[0], known.fresh[1]]
     }
 
     pub fn token(&self, token: Token) -> Glyph {
@@ -685,9 +689,19 @@ impl Builder<'_> {
                 self.gsub.rules(format!("letter {place}"), None, rules)
             })
             .collect();
+        let short = |role| self.text.some(role, |letter| LETTERS.contains(letter));
+        let short = set![short(Role::Plain), short(Role::Hole)];
+        let letter = LETTERS.chars().flat_map(|letter| {
+            let token = self.lexer.cargo.letter(letter);
+            [Role::Plain, Role::Hole].map(|role| (text.glyph(role, letter), [text.glyph(role, letter), token, gap]))
+        });
+        let letter = self.gsub.replace("short name", letter);
         // trying more letters than a name has takes longer than everything else about it
         let mut rules = vec![rule![word].ahead([word.clone()])];
         for letters in (1..=NAME_LETTERS).rev() {
+            if letters == 1 {
+                rules.push(rule![short].run(0, letter));
+            }
             let rule = rule![word].back(vec![word.clone(); letters - 1]).run(0, space);
             rules.push(rule.run_all(0, places[..letters].iter().copied()));
         }
@@ -811,8 +825,27 @@ impl Builder<'_> {
                 }
             }
         }
-        let tokens = set![lexer.raw, out.all(), lexer.hash, lexer.check, lexer.pieces, lexer.end];
-        self.pass("types", Some(tokens), rules);
+        self.pass("types", Some(self.not_text()), rules);
+    }
+
+    /// Everything that means something and is still in the text.
+    fn not_text(&self) -> Set {
+        let lexer = &self.lexer;
+        set![
+            lexer.cargo.in_text(),
+            self.cells.out.all(),
+            lexer.hash,
+            lexer.check,
+            lexer.pieces,
+            lexer.end
+        ]
+    }
+
+    fn pack(&mut self) {
+        let visible = self.not_text();
+        self.lexer
+            .cargo
+            .load(self.gsub, self.cells, self.lexer.pieces, &visible);
     }
 
     // ---- moving -----------------------------------------------------------------------------------------------------
@@ -822,8 +855,6 @@ impl Builder<'_> {
         let end: Set = self.lexer.end.into();
         let to_end = Some(end.clone());
         let Lexer {
-            raw,
-            tokens,
             pieces,
             piece_tokens,
             end: end_glyph,
@@ -832,37 +863,33 @@ impl Builder<'_> {
         let delete = self.cells.delete;
         let (var, out) = (self.cells.var, self.cells.out);
 
-        let mut copy = |from: Set, value_of: &dyn Fn(usize) -> Vec<Glyph>, zero: Glyph, count: usize| {
+        // a trip for each one, with a rule for each value
+        let mut haul = |name: &str, from: Family, zero: Glyph, count: usize| {
             let space = self.gsub.replace("space for token", [(end_glyph, [zero, end_glyph])]);
-            let rules = (0..count)
-                .map(|value| {
-                    let from: Set = value_of(value).into_iter().collect();
-                    let rule = rule![from, end].run(1, space);
-                    if value > 0 {
-                        rule.run(1, self.cells.add[value])
-                    } else {
-                        rule
-                    }
-                })
-                .collect();
-            let copy = self.gsub.rules("copy token", to_end.clone(), rules);
-            (from, copy)
+            let rules = (0..count).map(|value| {
+                let rule = rule![from.at(value), end].run(1, space);
+                if value > 0 {
+                    rule.run(1, self.cells.add[value])
+                } else {
+                    rule
+                }
+            });
+            (
+                from.range(0..count),
+                self.gsub.rules(name, to_end.clone(), rules.collect()),
+            )
         };
-        let family = |family: Family| move |value: usize| vec![family.at(value)];
-        let sum = self.cells.sum;
         let mut copies = vec![
-            copy(raw.into(), &family(raw), tokens.at(0), raw.len()),
-            copy(pieces.into(), &family(pieces), piece_tokens.at(0), pieces.len()),
+            haul("haul piece", pieces, piece_tokens.at(0), pieces.len()),
+            haul("haul number", out.small, var.small.at(0), 1000),
         ];
+
+        let sum = self.cells.sum;
         let space = self
             .gsub
             .replace("space for number", [(end_glyph, [sum.at(0), end_glyph])]);
         let add = self.cells.add_to_next(self.gsub, "copy number", sum, Amount::Value);
-        for (from, to) in [out.small]
-            .into_iter()
-            .chain(out.groups)
-            .zip([var.small].into_iter().chain(var.groups))
-        {
+        for (from, to) in out.groups.into_iter().zip(var.groups) {
             let to_token = self
                 .gsub
                 .shift("number to token", vec![(sum.range(0..1000), sum.distance_to(to))]);
@@ -879,7 +906,10 @@ impl Builder<'_> {
         let copied = set![out.top, out.special(TRUE), out.special(FALSE)];
         copies.push((copied, self.gsub.rules("copy other token", to_end.clone(), others)));
 
-        let mut rules: Vec<Rule> = Vec::new();
+        let too_many = self.lexer.token(Token::TooManyNames);
+        let count = self.lexer.known.count;
+        let cargo = self.lexer.cargo;
+        let mut rules = cargo.haul(self.gsub, self.cells, pieces, end_glyph, count, too_many);
         for (from, copy) in copies {
             let rule = rule![from].run(0, copy);
             // the start of a piece also has to be found later
@@ -893,25 +923,19 @@ impl Builder<'_> {
         let resolve = self.resolve();
         let (hash, check) = (self.lexer.hash, self.lexer.check);
         let start = self.lexer.known.start;
-        let space = self
-            .gsub
-            .replace("space for hash", [(end_glyph, [end_glyph, sum.at(0)])]);
         for (family, then) in [(hash, None), (check, Some(resolve))] {
-            // what is copied goes away, so it can stay a digit
-            let [to_digit, _] = self.cells.as_digit(self.gsub, family);
-            let to_hash = self
+            let space = self
                 .gsub
-                .shift("sum to hash", vec![(sum.range(0..1000), sum.distance_to(family))]);
-            let rule = rule![family, end, start]
-                .run(1, space)
-                .run(0, to_digit)
-                .run(0, add)
-                .run(2, to_hash);
-            let rule = rule.run_all(1, then);
-            let copy = self.gsub.rules("copy hash", Some(set![end, start]), vec![rule]);
+                .replace("space for hash", [(end_glyph, [end_glyph, family.at(0)])]);
+            let copies = (0..1000).map(|value| {
+                let rule = rule![family.at(value), end, start].run(1, space);
+                rule.run(2, self.cells.add[value]).run_all(1, then)
+            });
+            let copy = self.gsub.rules("haul hash", Some(set![end, start]), copies.collect());
             rules.push(rule![family.range(0..1000)].run(0, copy).run(0, delete));
         }
         self.pass("gather", None, rules);
+        cargo.unload(self.gsub, self.cells, self.lexer.names, piece_tokens);
 
         // nothing needs the letters of names any more, so functions can get their colour
         let text = self.text;
@@ -1138,7 +1162,7 @@ mod tests {
                 let name = bench.show(&[glyph]);
                 let (kind, index) = name.trim_matches(['[', ']']).rsplit_once('.').expect("a family");
                 match kind {
-                    "token" => {
+                    "cargo at the end" => {
                         let symbol = SYMBOLS
                             .iter()
                             .find(|(_, token)| *token as usize == index.parse::<usize>().unwrap());

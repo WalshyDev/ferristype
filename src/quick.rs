@@ -46,12 +46,22 @@ impl AsLow {
     }
 }
 
+/// A wide accumulator with nothing in its higher groups, which most have. That takes half as many steps.
+fn below_million(cells: &Cells) -> Vec<Set> {
+    let mut row = cells.acc_cells();
+    row[1] = cells.acc.top.at(TOP_ZERO).into();
+    row[2] = cells.acc.groups[2].at(0).into();
+    row
+}
+
 /// Lookups at the head that divide a wide accumulator.
 fn divide_wide(cells: &Cells, gsub: &mut Gsub, parts: &Parts, is_remainder: bool) -> Shortcuts {
     let acc = cells.acc;
     let [low, middle, upper] = acc.groups;
     let mut positive = cells.acc_cells();
     positive[1] = acc.top.range(TOP_ZERO..TOP_ZERO + TOP);
+
+    let below_million = below_million(cells);
 
     let as_low = AsLow::new(cells, gsub, 2000);
     let by = DIVISORS.into_iter().map(|divisor| {
@@ -77,24 +87,26 @@ fn divide_wide(cells: &Cells, gsub: &mut Gsub, parts: &Parts, is_remainder: bool
         let up = give("quotient of rest of", 1000 / divisor);
 
         let mut rule = Rule::new(positive.clone());
+        let mut quick = Rule::new(below_million.clone());
         if let Some(down) = down {
             rule = rule.run(2, down).run(3, down).run(4, down);
+            quick = quick.run(4, down);
         }
-        let rule = if is_remainder {
-            let to_small = gsub.replace(
+        let [quick, rule] = if is_remainder {
+            let rest = gsub.replace(
                 format!("% {divisor} of group"),
-                (0..most).map(|value| (low.at(value), [acc.small.at(value % divisor)])),
+                (0..most).map(|value| (low.at(value), [low.at(value % divisor)])),
             );
-            rule.run(4, to_small)
-                .run(3, cells.delete)
-                .run(2, cells.delete)
-                .run(1, cells.delete)
+            [quick, rule].map(|rule| rule.run(4, rest).run(1, parts.shrink))
         } else {
             let groups = (0..most).map(|value| (low.at(value), [low.at(value / divisor)]));
             let tops = (0..TOP).map(|value| (acc.top.at(TOP_ZERO + value), [acc.top.at(TOP_ZERO + value / divisor)]));
             let table = gsub.replace(format!("/ {divisor} of group"), groups.chain(tops));
             let up = up.expect("every divisor is below 1000");
-            [(3, true), (2, true), (1, false)]
+            let quick = as_low
+                .around(quick.run(4, table).run(4, up), 3, table)
+                .run(0, parts.narrow);
+            let rule = [(3, true), (2, true), (1, false)]
                 .into_iter()
                 .fold(rule.run(4, table), |rule, (at, is_group)| {
                     let rule = rule.run(at + 1, up);
@@ -104,14 +116,15 @@ fn divide_wide(cells: &Cells, gsub: &mut Gsub, parts: &Parts, is_remainder: bool
                         rule.run(at, table)
                     }
                 })
-                .run(0, parts.narrow)
+                .run(0, parts.narrow);
+            [quick, rule]
         };
         (
             divisor,
             gsub.rules(
                 format!("quick {} {divisor}", if is_remainder { "%" } else { "/" }),
                 None,
-                vec![rule],
+                vec![quick, rule],
             ),
         )
     });
@@ -158,6 +171,11 @@ fn multiply_wide(cells: &Cells, gsub: &mut Gsub, parts: &Parts) -> Shortcuts {
             )
         });
         let table = gsub.replace(format!("* {factor} of group"), groups.chain(tops));
+        // the result is still below a million, and there is nothing to check
+        let mut below_million = below_million(cells);
+        below_million[3] = middle.range(1..1000usize.div_ceil(factor));
+        let quick = as_low.around(Rule::new(below_million), 3, table);
+        let quick = quick.run(3, give).run(4, table);
         let rule = Rule::new(positive.clone()).run(1, table);
         // the carry goes up after the group above was multiplied, and before this one is
         let rule = as_low.around(rule.run(1, give), 2, table);
@@ -165,7 +183,11 @@ fn multiply_wide(cells: &Cells, gsub: &mut Gsub, parts: &Parts) -> Shortcuts {
         let rule = rule.run(3, give).run(4, table);
         (
             factor,
-            gsub.rules(format!("quick * {factor}"), None, vec![rule.run(0, parts.settle_mul)]),
+            gsub.rules(
+                format!("quick * {factor}"),
+                None,
+                vec![quick, rule.run(0, parts.settle_mul)],
+            ),
         )
     });
 

@@ -12,7 +12,7 @@ Try it at [ferristype.walshy.dev](https://ferristype.walshy.dev).
 
 There is no JavaScript and no WebAssembly. The lexer, the compiler and the machine that runs the program are glyph substitution rules, the kind that normally turn `fi` into a ligature. They run while a browser lays out the text.
 
-The site has bigger programs, such as Rule 30, six queens and the Towers of Hanoi, and a game of Snake. A little JavaScript writes the key presses into the program, and the font does the rest: moving, eating, crashing, keeping score and drawing.
+The site has bigger programs, such as Rule 30, six queens and the Towers of Hanoi, and two games: Snake, and a maze in 3D. A little JavaScript writes the key presses into the program, and the font does the rest: moving, eating, crashing, casting rays and drawing.
 
 It exists because [Moonotype](https://github.com/Cherry/moonotype) shipped a font that runs Lua, so we made a far superior Rust version.
 
@@ -31,9 +31,9 @@ pre {
 }
 ```
 
-A program is one line of text. Letter spacing turns the rules off, and wrapping cuts a program in two. Leave empty space below the line for the output.
+A program is one line of text. Letter spacing turns the rules off, and wrapping cuts a program in two. Leave empty space below the line for the output. Whole and half pixel sizes are best: at others, Chrome puts the output of long programs a little to the left.
 
-It works in Chrome, Firefox and Safari. Chrome and Firefox shape text with HarfBuzz, which the tests use. Safari uses Apple's Core Text, which the tests do not cover.
+It works in Chrome, Firefox and Safari. Chrome and Firefox shape text with HarfBuzz, which the tests use. Safari uses Apple's Core Text, and CI opens the site in it, and in Chrome, Edge and Firefox on Windows.
 
 Colours come from the font's palettes: the first is for light backgrounds, and `font-palette: dark` picks the second. `@font-palette-values` can change them, in this order: comments, keywords, numbers, strings, calls, types, errors.
 
@@ -59,7 +59,7 @@ let big = 2147483647; println!("so far so good"); println!("{}", big + 1);
 - Every integer type behaves as `i32`. Types are read and then ignored, and nothing is borrow checked.
 - A loop over an array sees changes made to the array on the way. In real Rust it goes over a copy.
 - A condition cannot have a block in it, and arrays cannot be passed to functions or printed whole.
-- There is room for 16 names, 24 pieces of text of up to 62 characters, 128 items in an array, 9 blocks and 6 parentheses inside each other, and 510 lines of output. A program can go around loops about 1,500 times.
+- There is room for 16 names, 24 pieces of text of up to 62 characters, 128 items in an array, 9 blocks and 6 parentheses inside each other, and 510 lines of output. A program can go around loops about 25,000 times, and print about 1,500 times.
 
 ## Fuel
 
@@ -67,25 +67,25 @@ HarfBuzz stops after a number of operations that depends on how long the line is
 
 ## Speed
 
-The programs are the ones Moonotype measures itself with, in both languages. Fuel is the operations a program takes, in characters of 4,096. Time is how long HarfBuzz takes to lay out the line, on an Apple silicon Mac. Both fonts were measured in turns by the same build of HarfBuzz 15.1, and these are the best of eight runs.
+The programs are the ones Moonotype measures itself with, in both languages. Fuel is the operations a program takes, in characters of 4,096. Time is how long HarfBuzz takes to lay out the line, on an Apple silicon Mac. Ferristype and Moonotype 1.5.0 were measured in turns by the same build of HarfBuzz 15.1, and these are the middle of 51 runs.
 
 | Program | Ferristype fuel | Ferristype time | Moonotype fuel | Moonotype time |
 | --- | --- | --- | --- | --- |
-| squares of 1 to 5 | 8 | 0.29 ms | 8 | 0.26 ms |
-| FizzBuzz to 15 | 43 | 0.81 ms | 35 | 1.29 ms |
-| Fibonacci below 1,000 | 28 | 0.62 ms | 49 | 1.62 ms |
-| primes up to 20 | 63 | 1.13 ms | 119 | 3.83 ms |
-| factorial of 10, recursive | 22 | 0.45 ms | 86 | 1.60 ms |
-| sorting 5 numbers | 59 | 0.97 ms | 78 | 1.81 ms |
-| Collatz steps from 27 (111 of them) | 93 | 1.60 ms | 188 | 8.42 ms |
+| squares of 1 to 5 | 3 | 0.09 ms | 7 | 0.21 ms |
+| FizzBuzz to 15 | 16 | 0.31 ms | 21 | 0.42 ms |
+| Fibonacci below 1,000 | 9 | 0.26 ms | 14 | 0.43 ms |
+| primes up to 20 | 26 | 0.52 ms | 53 | 1.25 ms |
+| factorial of 10, recursive | 13 | 0.24 ms | 19 | 0.48 ms |
+| sorting 5 numbers | 23 | 0.40 ms | 32 | 0.69 ms |
+| Collatz steps from 27 (111 of them) | 46 | 1.07 ms | 63 | 1.72 ms |
 
-Moonotype is a smaller download: 221 KiB, where Ferristype is 283 KiB.
+Ferristype is also the smaller download: 398 KiB, where Moonotype is 499 KiB.
 
 ## How it works
 
 1. **Lexer.** Characters combine into tokens. Each name becomes two hashes, one letter at a time, and gets a number from a table that grows as new names appear.
 2. **Compiler.** The tokens move to the end of the line, where one pass after another turns them into instructions for a small machine: parentheses get a depth, operators find the end of their right side, and blocks become jumps to labels.
-3. **Machine.** After the instructions come the variables, an accumulator and the output. One instruction at a time is *hot*. Its rule does the work, cools it down and heats the next one, so a whole loop body runs in one go. HarfBuzz only allows 64 nested calls and only moves forward, so every jump back waits for the next pass.
+3. **Machine.** After the instructions come the variables, an accumulator and the output. One instruction at a time is *hot*. Its rule does the work, cools it down and heats the next one, so a whole loop body runs in one go. Common statements, such as `n /= 2` and `if a < b`, are one instruction. HarfBuzz only allows 64 nested calls, so a jump back pauses the machine, and a few lookups that call each other start it again, up to 1,296 times in a pass.
 4. **Numbers.** A number below 1,000 is one glyph, and other numbers are four glyphs in base 1,000. Adding is one substitution, most multiplications are a table lookup, and overflow panics as it should.
 5. **Output.** The program is deleted, printed values become letters, and anchors place them under the start of the line.
 
@@ -101,6 +101,7 @@ cargo run --release -- bench
 cargo run --release -- compare moonotype.ttf
 cargo test
 HARFBUZZ=path/to/harfbuzz cargo test        # with another version of HarfBuzz
+npm install --no-save playwright && node tests/browsers.mjs webkit
 ```
 
 Browsers do not all have the same HarfBuzz. The submodule is 15.1. Firefox 157 has 14.4.0, which has bugs that the font works around. Chrome 159 has commit `316e8022`, which is slow to start with some kinds of rules. CI tests with all three.

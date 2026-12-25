@@ -9,11 +9,11 @@ const KEYS = {
 };
 const STEP_MS = 210;
 /** The program counts down from this. More would not fit in the longest line that the font knows. */
-const MOST_STEPS = 450;
+const MOST_STEPS = 600;
 /** A longer line has more fuel, and each step and each turn needs some. */
-const SHORTEST_LINE = 1400;
-const LINE_PER_STEP = 24;
-const LINE_PER_TURN = 28;
+const SHORTEST_LINE = 1000;
+const LINE_PER_STEP = 11;
+const LINE_PER_TURN = 52;
 /** As many as an array has room for. */
 const MOST_TURNS = 128;
 const LONGEST_TURN = 99;
@@ -67,7 +67,7 @@ function stop(message) {
 function reset() {
   turns = [{ way: RIGHT, steps: 1 }];
   wanted = [];
-  stop('Eat as much as you can in 450 steps. Press an arrow key to start.');
+  stop('Eat as much as you can in 600 steps. Press an arrow key to start.');
   draw();
 }
 

@@ -1,6 +1,7 @@
 //! Ferristype, a font that runs Rust. This program builds the font, and runs programs the way a browser would.
 
 mod bytes;
+mod cargo;
 mod cells;
 mod compiler;
 #[cfg(test)]

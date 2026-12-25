@@ -125,9 +125,9 @@ mod tests {
     fn nothing_shows_without_enough_fuel() {
         let runner = Runner::new();
         for program in [
-            r#"loop { println!("fuel"); }"#,
+            r#"for i in 0..400 { println!("{}", i * i * i); }"#,
             r#"for i in 0..400 { println!("{i} ab"); }"#,
-            r#"loop { print!("ab"); }"#,
+            r#"for i in 0..500 { print!("ab"); }"#,
         ] {
             let (mut too_short, mut enough) = (0, 0);
             // every spare character costs a little too, so the exact length is somewhere after this one
@@ -202,14 +202,18 @@ mod tests {
         }
     }
 
+    /// A program on the site that a script writes numbers into.
+    fn game(page: &str) -> String {
+        let (_, program) = page.split_once("<pre").expect("the game is on the page");
+        let (_, program) = program.split_once('>').expect("the tag ends");
+        let program = program.split("</pre>").next().unwrap_or_default().trim_end();
+        program.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    }
+
     /// `play.js` gives the program this much space, and a font cannot do anything about a game that needs more.
     #[test]
     fn games_have_enough_fuel() {
-        let site = include_str!("../site/play.html");
-        let (_, program) = site.split_once("<pre").expect("the game is on the page");
-        let (_, program) = program.split_once('>').expect("the tag ends");
-        let program = program.split("</pre>").next().unwrap_or_default().trim_end();
-        let program = program.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+        let program = game(include_str!("../site/play.html"));
         let turns = "[203, 302, 204]";
         assert!(program.contains(turns));
 
@@ -219,13 +223,35 @@ mod tests {
         let runner = Runner::new();
         for game in [zigzag, long, short] {
             let steps: usize = game.iter().map(|turn| turn % 100).sum();
-            let length = 1400 + 24 * steps + 28 * game.len();
+            let length = 1000 + 11 * steps + 52 * game.len();
             let line = format!("{:<length$}", program.replace(turns, &format!("{game:?}")));
             let output = runner.run_with(&line, Budget::Browser).output;
             assert!(
-                output.contains(&format!("{} steps left", 450 - steps as i32)),
+                output.contains(&format!("{} steps left", 600 - steps as i32)),
                 "{output}"
             );
+        }
+    }
+
+    /// The same for `maze.js`, on the way to the door and in as many steps as it allows.
+    #[test]
+    fn the_maze_has_enough_fuel() {
+        let program = game(include_str!("../site/maze.html"));
+        let moves = "[101]";
+        assert!(program.contains(moves));
+
+        let way_out = vec![
+            108, 304, 108, 304, 108, 404, 108, 404, 116, 404, 108, 304, 108, 304, 108, 404, 108,
+        ];
+        let wander = [103, 302, 102, 403].repeat(25);
+        let runner = Runner::new();
+        for (walk, sees) in [(vec![101], "▒"), (way_out, "you found the way out"), (wander, "·")] {
+            let steps: usize = walk.iter().map(|part| part % 100).sum();
+            let length = 8400 + 22 * steps + 20 * walk.len();
+            let line = format!("{:<length$}", program.replace(moves, &format!("{walk:?}")));
+            let output = runner.run_with(&line, Budget::Browser).output;
+            assert!(output.contains(sees), "{output}");
+            assert!(output.lines().count() >= 15, "{output}");
         }
     }
 }

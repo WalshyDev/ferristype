@@ -12,7 +12,7 @@ use crate::glyphs::{Family, Glyphs};
 use crate::lexer::{Lexer, Token};
 use crate::otl::{Gsub, Lookup, Rule};
 use crate::set::{Glyph, Set};
-use crate::vm::{BLOCKS, Code, NAMES, PARENS, PENDING_PER_DEPTH, Tag, Vm};
+use crate::vm::{BLOCKS, Code, FIRST_PART, NAMES, PAIRED, PARENS, PENDING, PENDING_PER_DEPTH, Tag, Vm};
 use crate::{rule, set};
 
 /// How many arguments a format string can take.
@@ -91,7 +91,7 @@ const ENDINGS: usize = PARTS + TUPLE;
 
 /// Where the values of a tuple wait. No operator uses these.
 fn part(index: usize) -> Tag {
-    Tag::Pending((index + 2) * PENDING_PER_DEPTH - 1)
+    Tag::Pending(FIRST_PART + index * PENDING_PER_DEPTH)
 }
 
 /// Tokens that know how deep they are.
@@ -1193,37 +1193,33 @@ impl Builder<'_> {
         let delete = self.cells.delete;
         self.add_gaps(&placed.loop_name.into(), 6);
 
-        let loads = Set::from(self.code(Code::Load(Tag::Name(0)))..=self.code(Code::Load(Tag::Name(NAMES - 1))));
+        let distances = Set::from(self.code(Code::Distance(0))..=self.code(Code::Distance(NAMES - 1)));
         let opened = |depth| placed.opened.at(block(Block::For, depth));
-        let limit = |depth| Tag::Limit(depth);
-        let conditions = [Op::Lt, Op::Le].map(|op| {
-            let entries = (0..BLOCKS).map(|depth| {
-                let test = [
-                    Code::Load(Tag::Name(0)),
-                    Code::Op(op, limit(depth)),
-                    Code::ExitIfFalse(depth),
-                ];
-                (opened(depth), test.map(|code| self.code(code)))
-            });
-            self.gsub.replace("loop condition", entries.collect::<Vec<_>>())
-        });
+        let to_distance = (0..BLOCKS).map(|depth| (opened(depth), [self.code(Code::Distance(0))]));
+        let to_distance = self.gsub.replace("length of range", to_distance.collect::<Vec<_>>());
         let first_store = self.to("store first", placed.range, self.code(Code::Store(Tag::Name(0))));
         let mut rules = Vec::new();
         for depth in 0..BLOCKS {
-            let head = [
-                placed.loop_end_name.at(0),
-                self.code(Code::Store(limit(depth))),
-                self.code(Code::LoopStart(depth)),
-            ];
-            let head = loads.iter().map(|load| (load, [head.as_slice(), &[load]].concat()));
-            let head = self.gsub.replace("head of loop", head.collect::<Vec<_>>());
-            for (is_inclusive, &condition) in conditions.iter().enumerate() {
+            for is_inclusive in [false, true] {
+                // how many turns come after this one is where the loop counts from
+                let head = [
+                    self.code(Code::ExitIfEmpty(depth, is_inclusive)),
+                    self.code(Code::Store(Tag::Limit(depth))),
+                    self.code(Code::LoopStart(depth)),
+                ];
+                let head = distances.iter().map(|distance| {
+                    (
+                        distance,
+                        [&[placed.loop_end_name.at(0), distance], head.as_slice()].concat(),
+                    )
+                });
+                let head = self.gsub.replace("head of loop", head.collect::<Vec<_>>());
                 let ranges: Set = (0..DEPTHS)
-                    .map(|paren| placed.range.at(paren * 2 + is_inclusive))
+                    .map(|paren| placed.range.at(paren * 2 + usize::from(is_inclusive)))
                     .collect();
                 for (name, &by_name) in add.iter().enumerate().take(NAMES) {
                     let rule = rule![placed.loop_name.at(name), ranges, opened(depth)]
-                        .run(2, condition)
+                        .run(2, to_distance)
                         .run(2, by_name)
                         .run(2, head)
                         .run(2, by_name)
@@ -1243,23 +1239,25 @@ impl Builder<'_> {
 
         // the end of the body gets to know the name from the start
         self.add_gaps(&placed.loop_end_name.into(), 3);
-        let increments = Set::from(self.code(Code::Increment(0))..=self.code(Code::Increment(NAMES - 1)));
         let mut rules = Vec::new();
         for depth in 0..BLOCKS {
             let close = placed.closed.at(block(Block::For, depth));
-            let tail = [Code::Increment(0), Code::Back(depth, false), Code::LoopEnd(depth)].map(|code| self.code(code));
+            let tail = [Code::Step(depth, 0), Code::Back(depth, false)].map(|code| self.code(code));
             let tail = self.gsub.replace("end of loop", [(close, tail)]);
-            let next = self.before("next of loop", &increments, self.code(Code::LoopNext(depth)));
-            let by_name = add.iter().take(NAMES).enumerate().map(|(name, &by_name)| {
-                rule![placed.loop_end_name.at(name), close]
-                    .run(1, tail)
-                    .run(1, by_name)
-                    .run(1, next)
-            });
+            let by_name = add
+                .iter()
+                .take(NAMES)
+                .enumerate()
+                .map(|(name, &by_name)| rule![placed.loop_end_name.at(name), close].run(1, tail).run(1, by_name));
             let by_name = by_name.collect();
             let find = self.gsub.rules("end of for", Some(close.into()), by_name);
-            let start = self.code(Code::Store(limit(depth)));
-            rules.push(rule![placed.loop_end_name, start].run(0, find).run(0, delete));
+            let start = [false, true].map(|is_inclusive| self.code(Code::ExitIfEmpty(depth, is_inclusive)));
+            let start = Set::from_iter(start);
+            rules.push(
+                rule![placed.loop_end_name, distances, start]
+                    .run(0, find)
+                    .run(0, delete),
+            );
         }
         self.pass("ends of for", Some(self.visible.clone()), rules);
         self.remove_gaps();
@@ -1377,7 +1375,7 @@ impl Builder<'_> {
                 .into_iter()
                 .collect();
             let load = self.before("take back", &operations, self.code(Code::Load(Tag::Pending(0))));
-            let last = Tag::Pending(crate::vm::PENDING - 1);
+            let last = Tag::Pending(PENDING - 1);
             let loads = Set::from(self.code(Code::Load(Tag::Pending(0)))..=self.code(Code::Load(last)));
             let store = self.before("right side", &loads, self.code(Code::Store(Tag::Right)));
 
@@ -1682,26 +1680,13 @@ impl Builder<'_> {
                     entries.push((placed.closed.at(block(kind, depth)), glyphs(closed)));
                 }
             };
-            let around = |has_check| {
-                [
-                    Code::LoopNext(depth),
-                    Code::Back(depth, has_check),
-                    Code::LoopEnd(depth),
-                ]
-            };
             both(Block::If, &[Code::IfFalse(depth)], &[]);
             both(Block::Else, &[], &[]);
-            both(Block::While, &[Code::ExitIfFalse(depth)], &around(false));
-            both(Block::Loop, &[], &around(true));
+            both(Block::While, &[Code::ExitIfFalse(depth)], &[Code::Back(depth, false)]);
+            both(Block::Loop, &[], &[Code::Back(depth, true)]);
             both(Block::Function, &[], &[Code::Return, Code::FunctionEnd]);
             both(Block::Main, &[], &[]);
-            let around = [
-                Code::LoopNext(depth),
-                Code::NextItem(depth),
-                Code::Back(depth, false),
-                Code::LoopEnd(depth),
-            ];
-            both(Block::For, &[], &around);
+            both(Block::For, &[], &[Code::NextItem(depth), Code::Back(depth, false)]);
             both(Block::Bare, &[], &[]);
             let start = self.code(Code::LoopStart(depth));
             entries.push((placed.repeat.at(depth * 2), vec![start]));
@@ -1729,21 +1714,216 @@ impl Builder<'_> {
         let rules = vec![rule![var.first()].back([operations]), rule![var.first()].run(0, load)];
         self.pass("numbers", None, rules);
 
+        self.fuse_statements();
+        self.fuse_loads();
+    }
+
+    fn change_code(&mut self, name: &str, changes: impl IntoIterator<Item = (Code, Code)>) -> Lookup {
+        let changes = changes.into_iter().map(|(from, to)| (self.code(from), [self.code(to)]));
+        let changes: Vec<_> = changes.collect();
+        self.gsub.replace(name, changes)
+    }
+
+    /// Turns instructions that often follow each other into one that does it all, on one trip to the memory.
+    fn fuse_statements(&mut self) {
+        let var = self.cells.var;
+        let delete = self.cells.delete;
+        let zero = Set::from(var.small.at(0));
+        let mut rules = Vec::new();
+
         let add: Set = self.code(Code::OpNumber(Op::Add)).into();
-        let rules = (0..NAMES)
-            .map(|name| {
-                let [load, store, increment] = [
-                    Code::Load(Tag::Name(name)),
-                    Code::Store(Tag::Name(name)),
-                    Code::Increment(name),
-                ]
-                .map(|code| self.code(code));
-                let to_increment = self.gsub.replace("increment", [(load, [increment])]);
-                let rule = rule![load, add, var.small.at(1), store];
-                rule.run(3, delete).run(2, delete).run(1, delete).run(0, to_increment)
-            })
+        let to_into = self.change_code(
+            "change variable",
+            Op::ARITHMETIC.map(|op| (Code::OpNumber(op), Code::Into(op, 0))),
+        );
+        let operations: Set = Op::ARITHMETIC
+            .map(|op| self.code(Code::OpNumber(op)))
+            .into_iter()
             .collect();
-        self.pass("increments", None, rules);
+        let to_print = self.change_code(
+            "print name",
+            (0..NAMES).map(|name| (Code::Load(Tag::Name(name)), Code::PrintName(name))),
+        );
+        let to_print_line = self.change_code(
+            "print name on line",
+            (0..NAMES).map(|name| (Code::Load(Tag::Name(name)), Code::PrintNameLine(name))),
+        );
+        let [print, new_line] = [Code::Print, Code::NewLine].map(|code| self.code(code));
+        for name in 0..NAMES {
+            let [load, store] = [Code::Load(Tag::Name(name)), Code::Store(Tag::Name(name))].map(|code| self.code(code));
+            let to_increment = self.change_code("increment", [(Code::Load(Tag::Name(name)), Code::Increment(name))]);
+            rules.extend([
+                rule![load, add, var.small.at(1), store]
+                    .run(3, delete)
+                    .run(2, delete)
+                    .run(1, delete)
+                    .run(0, to_increment),
+                rule![load, operations, var.number(), store]
+                    .run(3, delete)
+                    .run(1, to_into)
+                    .run(1, self.cells.add[name])
+                    .run(0, delete),
+                rule![load, print, new_line]
+                    .run(2, delete)
+                    .run(1, delete)
+                    .run(0, to_print_line),
+                rule![load, print].run(1, delete).run(0, to_print),
+            ]);
+        }
+        let to_line = self.change_code("print on line", [(Code::Print, Code::PrintLine)]);
+        rules.push(rule![print, new_line].run(1, delete).run(0, to_line));
+        let strings = (0..STRINGS).map(|index| (Code::PrintString(index), Code::PrintStringLine(index)));
+        let to_line = self.change_code("print string on line", strings);
+        let strings: Set = (0..STRINGS).map(|index| self.code(Code::PrintString(index))).collect();
+        rules.push(rule![strings, new_line].run(1, delete).run(0, to_line));
+
+        // comparing to zero, and to a thousand, which is the first number that does not fit in one glyph
+        let branches: Set = (0..BLOCKS)
+            .flat_map(|depth| [Code::IfFalse(depth), Code::ExitIfFalse(depth)])
+            .map(|code| self.code(code))
+            .collect();
+        let unless = [
+            (
+                Op::Eq,
+                Code::IfNonzero as fn(usize) -> Code,
+                Code::ExitIfNonzero as fn(usize) -> Code,
+            ),
+            (Op::Ne, Code::IfZero, Code::ExitIfZero),
+        ];
+        for (op, if_code, exit_code) in unless {
+            let changes = (0..BLOCKS).flat_map(|depth| {
+                [
+                    (Code::IfFalse(depth), if_code(depth)),
+                    (Code::ExitIfFalse(depth), exit_code(depth)),
+                ]
+            });
+            let to_unless = self.change_code("compare to zero", changes);
+            rules.push(
+                rule![self.code(Code::OpNumber(op)), zero, branches]
+                    .run(2, to_unless)
+                    .run(1, delete)
+                    .run(0, delete),
+            );
+        }
+        let order = [(Op::Lt, Op::Le), (Op::Ge, Op::Gt)].map(|(from, to)| (Code::OpNumber(from), Code::OpNumber(to)));
+        let compared: Set = order.iter().map(|&(from, _)| self.code(from)).collect();
+        let to_other = self.change_code("compare to less", order);
+        let wide_zero = var.wide_zero();
+        let to_less = self
+            .gsub
+            .replace("one less than a thousand", [(wide_zero[3], [var.small.at(999)])]);
+        rules.push(
+            rule![compared, wide_zero[0], wide_zero[1], var.groups[1].at(1), wide_zero[3]]
+                .run(4, to_less)
+                .run(3, delete)
+                .run(2, delete)
+                .run(1, delete)
+                .run(0, to_other),
+        );
+
+        let to_operation = self.change_code(
+            "operate on pending",
+            Op::ALL.map(|op| (Code::Op(op, Tag::Right), Code::OpPending(op, 0))),
+        );
+        let operations: Set = Op::ALL
+            .map(|op| self.code(Code::Op(op, Tag::Right)))
+            .into_iter()
+            .collect();
+        let store_right = self.code(Code::Store(Tag::Right));
+        for index in 0..PENDING {
+            rules.push(
+                rule![store_right, self.code(Code::Load(Tag::Pending(index))), operations]
+                    .run(2, to_operation)
+                    .run(2, self.cells.add[index])
+                    .run(1, delete)
+                    .run(0, delete),
+            );
+        }
+
+        // the last part of a tuple does not have to wait for the others
+        let names: Vec<Code> = (0..NAMES).map(|name| Code::Store(Tag::Name(name))).collect();
+        let stores: Set = names.iter().map(|&code| self.code(code)).collect();
+        for parts in 2..=TUPLE {
+            let last = part(parts - 1);
+            let between = (0..parts - 1).flat_map(|index| [self.code(Code::Load(part(index))).into(), stores.clone()]);
+            let row = std::iter::once(Set::from(self.code(Code::Store(last))))
+                .chain(between)
+                .chain([self.code(Code::Load(last)).into()]);
+            let row: Vec<Set> = row.collect();
+            for &name in &names {
+                let to_store = self.change_code("store last part", [(Code::Store(last), name)]);
+                let rule = Rule::new(row.iter().cloned().chain([self.code(name).into()]));
+                rules.push(rule.run(2 * parts, delete).run(2 * parts - 1, delete).run(0, to_store));
+            }
+        }
+        self.pass("fuse statements", None, rules);
+    }
+
+    /// Leaves out loading what is still there, and loads together with what comes next.
+    fn fuse_loads(&mut self) {
+        let var = self.cells.var;
+        let delete = self.cells.delete;
+        let mut rules = Vec::new();
+        for name in 0..NAMES {
+            let [load, store] = [Code::Load(Tag::Name(name)), Code::Store(Tag::Name(name))].map(|code| self.code(code));
+            let into: Set = Op::ARITHMETIC
+                .map(|op| self.code(Code::Into(op, name)))
+                .into_iter()
+                .collect();
+            rules.push(rule![store, load].run(1, delete));
+            rules.push(rule![into, var.small, load].run(2, delete));
+        }
+
+        let pairs = Op::ALL
+            .into_iter()
+            .flat_map(|op| (0..PAIRED).map(move |right| (Code::Op(op, Tag::Name(right)), Code::LoadOp(op, 0, right))));
+        let operations: Set = pairs.clone().map(|(from, _)| self.code(from)).collect();
+        let to_pair = self.change_code("load and operate", pairs);
+        for name in 0..PAIRED {
+            rules.push(
+                rule![self.code(Code::Load(Tag::Name(name))), operations]
+                    .run(1, to_pair)
+                    .run(1, self.cells.add[name * PAIRED])
+                    .run(0, delete),
+            );
+        }
+        // `x + 1`, and `1 + x` too when that is the same
+        let to_then = self.change_code(
+            "load and then",
+            Op::ALL.map(|op| (Code::OpNumber(op), Code::LoadThen(op, 0))),
+        );
+        let on_numbers: Set = Op::ALL.map(|op| self.code(Code::OpNumber(op))).into_iter().collect();
+        for name in 0..NAMES {
+            rules.push(
+                rule![self.code(Code::Load(Tag::Name(name))), on_numbers, var.number()]
+                    .run(1, to_then)
+                    .run(1, self.cells.add[name])
+                    .run(0, delete),
+            );
+        }
+        for op in [Op::Add, Op::Mul, Op::Eq, Op::Ne] {
+            let to_then = self.change_code("then load", [(Code::LoadNumber, Code::LoadThen(op, 0))]);
+            for name in 0..NAMES {
+                let operation = self.code(Code::Op(op, Tag::Name(name)));
+                rules.push(
+                    rule![self.code(Code::LoadNumber), var.number(), operation]
+                        .run(2, delete)
+                        .run(0, to_then)
+                        .run(0, self.cells.add[name]),
+                );
+            }
+        }
+
+        let names = || (0..NAMES).map(Tag::Name);
+        let stores: Set = names().map(|name| self.code(Code::Store(name))).collect();
+        let to_take = (0..NAMES).map(|name| (Code::Store(Tag::Name(name)), Code::TakePart(name)));
+        let to_take = self.change_code("take part", to_take);
+        rules.push(
+            rule![self.code(Code::Load(part(0))), stores]
+                .run(1, to_take)
+                .run(0, delete),
+        );
+        self.pass("fuse loads", None, rules);
     }
 
     /// Anything that is still a token was not used right.

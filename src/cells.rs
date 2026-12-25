@@ -23,7 +23,9 @@ pub const FALSE: usize = 0;
 pub const TRUE: usize = 1;
 pub const UNIT: usize = 2;
 pub const STRING: usize = 3;
-pub const SPECIALS: usize = STRING + STRINGS;
+/// What the accumulator has when a loop is over.
+pub const DONE: usize = STRING + STRINGS;
+pub const SPECIALS: usize = DONE + 1;
 /// The top digit starts here, because it can go below zero.
 pub const TOP_ZERO: usize = 8;
 const TOPS: usize = 2 * TOP_ZERO;
@@ -44,6 +46,8 @@ pub enum Op {
 }
 
 impl Op {
+    /// Operators that give another number.
+    pub const ARITHMETIC: [Op; 5] = [Op::Add, Op::Sub, Op::Mul, Op::Div, Op::Rem];
     pub const ALL: [Op; 11] = [
         Op::Add,
         Op::Sub,
@@ -183,22 +187,6 @@ impl Value {
     pub fn all(&self) -> Set {
         set![self.small, self.top, self.groups[0], self.groups[1], self.groups[2]]
     }
-
-    /// Where each kind of glyph goes when this value turns into another one in place.
-    pub fn shifts_to(&self, other: &Value) -> Vec<(Set, i32)> {
-        let mut shifts = vec![
-            (self.number(), self.small.distance_to(other.small)),
-            (
-                self.any_special(),
-                i32::from(other.special(0)) - i32::from(self.special(0)),
-            ),
-            (self.top.into(), self.top.distance_to(other.top)),
-        ];
-        for (from, to) in self.groups.iter().zip(&other.groups) {
-            shifts.push((from.range(0..1000), from.distance_to(*to)));
-        }
-        shifts
-    }
 }
 
 pub struct Cells {
@@ -206,6 +194,9 @@ pub struct Cells {
     pub var: Value,
     /// The accumulator, with room for one sum in each group.
     pub acc: Value,
+    /// The right-hand side of an operation, right before the accumulator. It is 0 while there is none. The lookups that
+    /// operate take it as a variable, which the ones in `operand_ops` turn it into.
+    pub operand: Family,
     /// What was printed.
     pub out: Value,
     /// Always right before the accumulator.
@@ -215,6 +206,12 @@ pub struct Cells {
     /// Copies a value to the accumulator, whatever was there.
     pub load: Lookup,
     pub ops: BTreeMap<Op, Lookup>,
+    /// The same for a small number in the operand, which is 0 again after that.
+    pub operand_ops: BTreeMap<Op, Lookup>,
+    /// How far the accumulator is from a value below it, even if that does not fit in an `i32`.
+    pub distance: Lookup,
+    /// Makes a wide accumulator a small zero, starting at its top digit.
+    pub collapse: Lookup,
     pub negate: Lookup,
     pub not: Lookup,
     /// Changes the sign of a wide accumulator, even if the result does not fit in an `i32`.
@@ -255,6 +252,7 @@ impl Cells {
         let acc = Value::new(glyphs, "acc", 2000);
         glyphs.skip_to_block(NUMBERS_BLOCK, 0);
         let out = Value::new(glyphs, "out", 1000);
+        let operand = glyphs.marks("operand", 1000);
         let digit = glyphs.marks("digit group", 1000);
         let sum = glyphs.marks("sum", 2000);
         let high = [glyphs.marks("high group 0", 2000), glyphs.marks("high group 1", 2000)];
@@ -282,11 +280,15 @@ impl Cells {
         let mut cells = Self {
             var,
             acc,
+            operand,
             out,
             acc_head,
             panics,
             load: delete,
             ops: BTreeMap::new(),
+            operand_ops: BTreeMap::new(),
+            distance: delete,
+            collapse: delete,
             negate: delete,
             not: delete,
             magnitude: delete,
@@ -311,6 +313,7 @@ impl Cells {
             self.acc.small.range(0..1000),
             self.sum.range(0..1000),
             self.digit.into(),
+            self.operand.into(),
         ];
         for family in self
             .acc
@@ -365,6 +368,32 @@ impl Cells {
             rule![from, to].run(1, self.add[amount])
         });
         gsub.rules(name, Some(filter.into()), rules.collect())
+    }
+
+    /// Rules that copy a value to a zero before it. `pattern` makes a rule that starts at the zero, and sees the value if it
+    /// is in a set. `first` runs before any of that.
+    ///
+    /// Only the glyph that comes first can pick one of many rules, and that is not the value. So these go through ten rules
+    /// for each decimal digit, and most values have only one of those.
+    pub(crate) fn copy_back(
+        &self,
+        gsub: &mut Gsub,
+        filter: Option<&Set>,
+        from: Family,
+        pattern: &dyn Fn(Set) -> Rule,
+        first: Option<Lookup>,
+    ) -> Vec<Rule> {
+        let digits = [100, 10, 1].map(|unit| {
+            let rules = (0..10).map(|digit| {
+                let values = (0..1000).filter(|value| value / unit % 10 == digit);
+                let rule = pattern(values.map(|value| from.at(value)).collect());
+                rule.run_all(0, (digit > 0).then(|| self.add[digit * unit]))
+            });
+            gsub.rules("copy digit", filter.cloned(), rules.collect())
+        });
+        let one_digit = pattern(from.range(1..10)).run_all(0, first).run(0, digits[2]);
+        let more = pattern(from.range(10..1000)).run_all(0, first).run_all(0, digits);
+        vec![pattern(from.at(0).into()).run_all(0, first), one_digit, more]
     }
 
     /// Makes a glyph look like a digit, which [`Cells::add_to_next`] knows, and back.
@@ -445,10 +474,6 @@ impl Cells {
                 )
             }),
         );
-        let to_small = gsub.replace(
-            "narrow",
-            (0..1000).map(|value| (acc.groups[0].at(value), [acc.small.at(value)])),
-        );
         let zero = gsub.replace(
             "zero",
             acc.small
@@ -465,21 +490,23 @@ impl Cells {
         // ---- loading ------------------------------------------------------------------------------------------------
 
         let [top, second, first, lowest] = acc.wide();
+        // Core Text only gets the places of glyphs back that were taken away if the glyph before them turns into more. So a
+        // number that gets smaller keeps its first glyph, and that is the one that grows
         let to_zero = gsub.replace(
             "small zero",
-            acc.groups[0].iter().map(|glyph| (glyph, [acc.small.at(0)])),
+            acc.top
+                .iter()
+                .map(|glyph| (glyph, [acc.small.at(0)]))
+                .collect::<Vec<_>>(),
         );
-        let collapse = gsub.rules(
-            "collapse",
-            None,
-            vec![
-                rule![top.clone(), second, first, lowest]
-                    .run(3, to_zero)
-                    .run(2, self.delete)
-                    .run(1, self.delete)
-                    .run(0, self.delete),
-            ],
-        );
+        let drop_groups = |rule: Rule| rule.run(3, self.delete).run(2, self.delete).run(1, self.delete);
+        let row = rule![top.clone(), second.clone(), first.clone(), lowest.clone()];
+        let collapse = gsub.rules("collapse", None, vec![drop_groups(row.clone().run(0, to_zero))]);
+        let pattern = |from: Set| rule![set![acc.top, acc.small], second, first, from];
+        let copies = self.copy_back(gsub, None, acc.groups[0], &pattern, Some(to_zero));
+        let copy = gsub.rules("take lowest", None, copies);
+        let shrink = row.run(0, copy);
+        let shrink = gsub.rules("shrink", None, vec![drop_groups(shrink)]);
         let add_small = self.add_to_next(gsub, "add to small", acc.first(), Amount::Value);
         let subtract_small = self.add_to_next(gsub, "subtract from small", acc.first(), Amount::From(1000));
         let specials: Vec<Lookup> = (0..SPECIALS)
@@ -533,22 +560,32 @@ impl Cells {
                 .run(1, add_groups[2])
                 .run(0, add_top)
         };
+        let mut below_million = wide_var.clone();
+        below_million[0] = var.top.at(TOP_ZERO).into();
+        below_million[1] = var.groups[2].at(0).into();
         let load_wide = gsub.rules(
             "load wide",
             None,
-            vec![add_wide(Rule::new(wide_var.clone()).run(0, make_zero))],
-        );
-        self.load = gsub.rules(
-            "load",
-            to_acc.clone(),
             vec![
-                rule![var.number(), acc.small.at(0)].run(0, add_small),
-                rule![var.number(), any_small].run(1, zero).run(0, add_small),
-                rule![var.number(), acc.top].run(1, collapse).run(0, add_small),
-                rule![var.any_special()].run(0, load_special),
-                rule![var.top].run(0, load_wide),
+                Rule::new(below_million)
+                    .run(0, make_zero)
+                    .run(3, add_groups[0])
+                    .run(2, add_groups[1]),
+                add_wide(Rule::new(wide_var.clone()).run(0, make_zero)),
             ],
         );
+        let mut rules: Vec<Rule> = (0..1000)
+            .map(|value| {
+                rule![var.small.at(value), any_small]
+                    .run(1, zero)
+                    .run(1, self.add[value])
+            })
+            .collect();
+        rules.push(rule![var.number(), acc.top].run(1, collapse).run(0, add_small));
+        rules.push(rule![var.any_special()].run(0, load_special));
+        rules.push(rule![var.top].run(0, load_wide));
+        self.load = gsub.rules("load", to_acc.clone(), rules);
+        self.collapse = collapse;
 
         // ---- settling -----------------------------------------------------------------------------------------------
 
@@ -564,10 +601,7 @@ impl Cells {
                     acc.groups[1].at(0),
                     acc.groups[0]
                 ]
-                .run(4, to_small)
-                .run(3, self.delete)
-                .run(2, self.delete)
-                .run(1, self.delete),
+                .run(1, shrink),
             ],
         );
         // i32::MAX is 2,147,483,647 and i32::MIN is -3,000,000,000 + 852,516,352
@@ -576,6 +610,8 @@ impl Cells {
             let head = self.acc_head;
             let at = |top: i32| acc.top.at((TOP_ZERO as i32 + top) as usize);
             vec![
+                // most numbers are nowhere near
+                rule![head, acc.top.range(TOP_ZERO - 2..TOP_ZERO + 2)],
                 rule![head, acc.top.range(TOP_ZERO + 3..TOPS)].run(0, raise),
                 rule![head, acc.top.range(0..TOP_ZERO - 3)].run(0, raise),
                 rule![head, at(2), upper.range(148..1000)].run(0, raise),
@@ -713,12 +749,17 @@ impl Cells {
                 vec![rule.run(1, settle)],
             )
         };
-        let small_op = |change: Lookup, fix: Lookup, to_wide: Lookup| {
-            vec![
-                rule![var.number(), acc.number()].run(0, change).run(1, fix),
-                rule![var.number(), acc.top].run(0, to_wide),
-                rule![var.number(), acc.any_special()].run(0, not_a_number),
-            ]
+        let small_op = |amount: Amount, fix: Lookup, to_wide: Lookup| {
+            let add = |value: usize| match amount {
+                Amount::Value => self.add[value],
+                Amount::From(whole) => self.add[whole - value],
+            };
+            let mut rules: Vec<Rule> = (0..1000)
+                .map(|value| rule![var.small.at(value), acc.number()].run(1, add(value)).run(1, fix))
+                .collect();
+            rules.push(rule![var.number(), acc.top].run(0, to_wide));
+            rules.push(rule![var.number(), acc.any_special()].run(0, not_a_number));
+            rules
         };
         let dispatch = |gsub: &mut Gsub, name: &str, mut rules: Vec<Rule>, special: Lookup, wide: Lookup| {
             rules.push(rule![var.any_special()].run(0, special));
@@ -734,16 +775,24 @@ impl Cells {
         let then = settle_from(gsub, "settle sum", settle_add);
         let wide = wide_only(gsub, "add", add_parts, then);
         let mixed = small_to_wide(gsub, "add", false, settle_add);
-        let small = small_op(add_small, fix_add, mixed);
+        let small = small_op(Amount::Value, fix_add, mixed);
         let op = dispatch(gsub, "add", small, special_is_wrong, wide);
         ops.insert(Op::Add, op);
 
         let then = settle_from(gsub, "settle difference", settle_sub);
         let wide = wide_only(gsub, "subtract", subtract_parts, then);
         let mixed = small_to_wide(gsub, "subtract", true, settle_sub);
-        let small = small_op(subtract_small, fix_sub, mixed);
+        let small = small_op(Amount::From(1000), fix_sub, mixed);
         let op = dispatch(gsub, "subtract", small, special_is_wrong, wide);
         ops.insert(Op::Sub, op);
+
+        let settle_distance = carry_from_head(Rule::new(wide_acc.clone()), &carries).run(0, narrow);
+        let settle_distance = gsub.rules("settle distance", None, vec![settle_distance]);
+        let then = settle_from(gsub, "settle distance", settle_distance);
+        let wide = wide_only(gsub, "distance", subtract_parts, then);
+        let mixed = small_to_wide(gsub, "distance", true, settle_distance);
+        let small = small_op(Amount::From(1000), fix_sub, mixed);
+        let distance = dispatch(gsub, "distance", small, special_is_wrong, wide);
 
         // ---- comparing ----------------------------------------------------------------------------------------------
 
@@ -765,14 +814,14 @@ impl Cells {
             .map(|order| {
                 gsub.replace(
                     format!("answer {op:?} {order:?}"),
-                    acc.groups[0].iter().map(|from| (from, [answer(order)])),
+                    acc.top.iter().map(|from| (from, [answer(order)])),
                 )
             });
             let decide = |rule: Rule, order: usize| {
-                rule.run(4, answers[order])
+                rule.run(1, answers[order])
+                    .run(4, self.delete)
                     .run(3, self.delete)
                     .run(2, self.delete)
-                    .run(1, self.delete)
             };
             let zero = [acc.top.at(TOP_ZERO), upper.at(0), middle.at(0), low.at(0)].map(Set::from);
             let mut below = wide_acc.clone();
@@ -795,7 +844,7 @@ impl Cells {
             let then = settle_from(gsub, &name, settle);
             let wide = wide_only(gsub, &name, subtract_parts, then);
             let mixed = small_to_wide(gsub, &name, true, settle);
-            let small = small_op(subtract_small, fix, mixed);
+            let small = small_op(Amount::From(1000), fix, mixed);
 
             // values that are not numbers are only ever equal or not
             let special = match op {
@@ -896,6 +945,7 @@ impl Cells {
         let parts = Parts {
             widen,
             narrow,
+            shrink,
             mismatch_acc: not_a_number,
             mismatch_var: special_is_wrong,
             add_small,
@@ -921,11 +971,30 @@ impl Cells {
             ),
         };
         self.ops = ops;
+        self.distance = distance;
         self.negate = negate;
         self.not = not;
         self.magnitude = parts.negate;
         self.narrow = narrow;
         self.add_long_arithmetic(gsub, &parts);
+        self.add_operand(gsub);
+    }
+}
+
+impl Cells {
+    /// Operations with the operand, which is a variable while they run.
+    fn add_operand(&mut self, gsub: &mut Gsub) {
+        let (operand, small) = (self.operand, self.var.small);
+        let to_var = gsub.shift("operand to var", vec![(operand.into(), operand.distance_to(small))]);
+        let reset = gsub.replace("no operand", (0..1000).map(|value| (small.at(value), [operand.at(0)])));
+        self.operand_ops = self
+            .ops
+            .iter()
+            .map(|(&op, &lookup)| {
+                let rule = rule![operand].run(0, to_var).run(0, lookup).run(0, reset);
+                (op, gsub.rules(format!("{op:?} with operand"), None, vec![rule]))
+            })
+            .collect();
     }
 }
 
@@ -933,6 +1002,8 @@ impl Cells {
 pub(crate) struct Parts {
     pub widen: Lookup,
     pub narrow: Lookup,
+    /// Makes a wide accumulator small, starting at its top digit. Only the lowest group counts.
+    pub shrink: Lookup,
     /// Stops the program if the accumulator is not a number, or if the other side is not.
     pub mismatch_acc: Lookup,
     pub mismatch_var: Lookup,
@@ -989,6 +1060,7 @@ mod tests {
         glyphs.base("space");
         let cells = Cells::new(&mut glyphs, &mut gsub);
         let start = glyphs.marks("op", Op::ALL.len() + 3);
+        let after_everything = glyphs.mark("after everything");
         cells.finish(&glyphs, &mut gsub, &Set::default());
 
         let first = cells.var.first();
@@ -1015,7 +1087,13 @@ mod tests {
             let head = line.len();
             line.push(cells.acc_head);
             line.extend(cells.acc.encode(left));
-            let (after, operations) = bench.run(&line);
+            line.push(after_everything);
+            let (mut after, operations) = bench.run(&line);
+            assert_eq!(
+                after.pop(),
+                Some(after_everything),
+                "{what} changes what comes after it"
+            );
 
             let is_right = after[..head] == line[..head]
                 && match wanted {

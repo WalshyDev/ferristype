@@ -32,10 +32,12 @@ const BLOCKS: usize = 320;
 const FEW: usize = 4;
 /// When there are more, this many get one before looking for the rest, which is one lookup deeper. HarfBuzz gives up on the
 /// whole line past 64 deep, so this has to be enough for as many references as there can be.
-const AT_ONCE: [usize; 3] = [32, 12, FEW + 1];
+const AT_ONCE: [usize; 3] = [48, 12, FEW + 1];
 const DEEPEST: usize = 64;
+/// HarfBuzz ends a rule that adds this many glyphs, and with that the sweep.
+const MOST_PER_SWEEP: usize = 64;
 const _: () = assert!(
-    SWEEPS / AT_ONCE[0] + 2 + 2 + 5 < DEEPEST,
+    SWEEPS * MOST_PER_SWEEP / AT_ONCE[0] + 2 + 2 + 5 < DEEPEST,
     "programs can print a string too often"
 );
 /// How many blocks of text are counted at once.

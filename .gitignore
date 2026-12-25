@@ -2,3 +2,4 @@
 /dist
 /.cache
 /.cloudflare
+/node_modules
