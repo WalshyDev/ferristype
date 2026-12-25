@@ -214,7 +214,7 @@ fn multiply_small(cells: &Cells, gsub: &mut Gsub, long: &Long) -> Lookup {
         "difference to sum",
         vec![(difference.into(), difference.distance_to(sum))],
     );
-    let square = rule![cells.var.small, sum, difference]
+    let square = rule![cells.right(0..1000), sum, difference]
         .run(0, add)
         .run(0, subtract)
         .run(2, to_sum)
@@ -234,10 +234,10 @@ fn multiply_small(cells: &Cells, gsub: &mut Gsub, long: &Long) -> Lookup {
     let finish = gsub.rules(
         "then finish small product",
         Some(sum.into()),
-        vec![rule![cells.var.small, sum].run(1, finish)],
+        vec![rule![cells.right(0..1000), sum].run(1, finish)],
     );
     let narrow = at_head(cells, gsub, "narrow product", long.parts.narrow);
-    let start = rule![cells.var.small, acc.small]
+    let start = rule![cells.right(0..1000), acc.small]
         .run(1, space)
         .run(0, square)
         .run(0, finish)
@@ -258,16 +258,16 @@ fn divide_small(cells: &Cells, gsub: &mut Gsub, long: &Long, is_remainder: bool)
         );
         let went = if is_remainder { long.wrap } else { up };
         let rules = vec![
-            rule![cells.var.small, small.range(1000..2000)]
+            rule![cells.right(0..1000), small.range(1000..2000)]
                 .run(1, went)
                 .run(0, step),
-            rule![cells.var.small, small.range(0..1000)]
+            rule![cells.right(0..1000), small.range(0..1000)]
                 .run(0, long.parts.add_small)
                 .run(1, long.wrap),
         ];
         gsub.rules("check small", Some(small.into()), rules)
     };
-    let rule = rule![cells.var.small, small]
+    let rule = rule![cells.right(0..1000), small]
         .run(0, long.parts.subtract_small)
         .run(0, again);
     gsub.define(step, Some(small.into()), vec![rule]);
@@ -285,11 +285,11 @@ fn divide_small(cells: &Cells, gsub: &mut Gsub, long: &Long, is_remainder: bool)
         None,
         vec![rule![small, digit].run(1, keep).run(0, cells.delete)],
     );
-    let rule = rule![cells.var.small, small].run(1, count).run(0, step);
+    let rule = rule![cells.right(0..1000), small].run(1, count).run(0, step);
     let finish = gsub.rules(
         "finish small",
         Some(small.into()),
-        vec![rule![cells.var.small, small].run(1, keep)],
+        vec![rule![cells.right(0..1000), small].run(1, keep)],
     );
     gsub.rules("divide small", Some(small.into()), vec![rule.run(0, finish)])
 }
@@ -311,9 +311,13 @@ pub(crate) fn operation(long_way: &Long, gsub: &mut Gsub, op: Op, long: Lookup) 
     let mut too_big_rules = Vec::new();
     for (by, shortcut) in shortcuts {
         let shortcut = at_head(cells, gsub, "shortcut", shortcut);
-        wide_rules.push(rule![var.small.at(by), positive(acc.top)].run(0, shortcut));
+        wide_rules.push(rule![cells.right(by..by + 1), positive(acc.top)].run(0, shortcut));
         if op == Op::Mul {
-            too_big_rules.push(rule![var.small.at(by), number].run(1, parts.widen).run(0, shortcut));
+            too_big_rules.push(
+                rule![cells.right(by..by + 1), number]
+                    .run(1, parts.widen)
+                    .run(0, shortcut),
+            );
             wide_rules.push(
                 rule![positive(var.top), small.at(by)]
                     .run(0, cells.load)
@@ -331,26 +335,26 @@ pub(crate) fn operation(long_way: &Long, gsub: &mut Gsub, op: Op, long: Lookup) 
             },
         );
         let zero = at_head(cells, gsub, "divided by zero", zero);
-        wide_rules.push(rule![var.small.at(0), set![number, acc.top]].run(0, zero));
+        wide_rules.push(rule![cells.right(0..1), set![number, acc.top]].run(0, zero));
     }
-    wide_rules.push(rule![set![var.number(), var.top], set![number, acc.top]].run(0, long));
-    wide_rules.push(rule![set![var.number(), var.top], acc.any_special()].run(0, parts.mismatch_acc));
+    wide_rules.push(rule![set![cells.right(0..1000), var.top], set![number, acc.top]].run(0, long));
+    wide_rules.push(rule![set![cells.right(0..1000), var.top], acc.any_special()].run(0, parts.mismatch_acc));
     let wide = gsub.rules(format!("{op:?} wide or wrong"), to_acc.clone(), wide_rules);
 
     // the tables give 1000 more, which tells what they changed from what they did not
-    let small_rules = if op == Op::Mul {
+    let mut rules: Vec<Rule> = if op == Op::Mul {
         let too_big = multiply_small(cells, gsub, long_way);
-        let mut rules = vec![rule![var.small, small.range(1000..2000)].run(1, long_way.wrap)];
+        let mut rules = vec![rule![cells.right(0..1000), small.range(1000..2000)].run(1, long_way.wrap)];
         rules.extend(too_big_rules);
-        rules.push(rule![var.small, number].run(0, too_big));
+        rules.push(rule![cells.right(0..1000), number].run(0, too_big));
         let check = gsub.rules("check product", to_acc.clone(), rules);
         let tables = multiplication_tables(cells, gsub);
         let by_table = tables
             .iter()
             .enumerate()
-            .map(|(value, &table)| rule![var.small.at(value), number].run(1, table).run(0, check));
+            .map(|(value, &table)| rule![cells.right(value..value + 1), number].run(1, table).run(0, check));
         by_table
-            .chain([rule![var.small.range(TABLES..1000), number].run(0, too_big)])
+            .chain([rule![cells.right(TABLES..1000), number].run(0, too_big)])
             .collect()
     } else {
         let tables = if is_remainder {
@@ -360,32 +364,25 @@ pub(crate) fn operation(long_way: &Long, gsub: &mut Gsub, op: Op, long: Lookup) 
         };
         let mut rules: Vec<Rule> = (1..QUICK_DIVISORS)
             .map(|divisor| {
-                rule![var.small.at(divisor), number]
+                rule![cells.right(divisor..divisor + 1), number]
                     .run(1, tables[divisor - 1])
                     .run(1, long_way.wrap)
             })
             .collect();
         let take_off = divide_small(cells, gsub, long_way, is_remainder);
-        rules.push(rule![var.small.range(QUICK_DIVISORS..1000), number].run(0, take_off));
-        rules.push(rule![var.small.at(0), number].run(0, wide));
+        rules.push(rule![cells.right(QUICK_DIVISORS..1000), number].run(0, take_off));
+        rules.push(rule![cells.right(0..1), number].run(0, wide));
         rules
     };
-    let table = gsub.rules(format!("{op:?} small"), to_acc.clone(), small_rules);
-
-    let either = gsub.rules(
-        format!("{op:?} number"),
-        to_acc,
-        vec![
-            rule![var.small, number].run(0, table),
-            rule![var.small, cells.acc_first()].run(0, wide),
-        ],
-    );
-    let rules = vec![
-        rule![var.number()].run(0, either),
-        rule![var.any_special()].run(0, parts.mismatch_var),
-        rule![var.top].run(0, wide),
-    ];
-    gsub.rules(format!("{op:?}"), None, rules)
+    // After a panic the accumulator can be anything, and working on that might never end. The panic is before it, and
+    // nothing here matches that.
+    rules.extend([
+        rule![cells.right(0..1000), cells.acc_first().minus(&number)].run(0, wide),
+        rule![var.top, cells.acc_first()].run(0, wide),
+        rule![var.any_special(), cells.acc_first()].run(0, parts.mismatch_var),
+    ]);
+    let filter = set![cells.acc_first(), cells.panics];
+    gsub.rules(format!("{op:?}"), Some(filter), rules)
 }
 
 fn multiplication_tables(cells: &Cells, gsub: &mut Gsub) -> Vec<Lookup> {

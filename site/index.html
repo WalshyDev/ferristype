@@ -147,18 +147,30 @@
 
 <section>
 <h2>// how fast it is</h2>
-<p>Ferristype exists because of <a href="https://moonotype.jross.dev/">Moonotype</a>, James Ross's font that runs Lua. These are the programs Moonotype measures itself with, in both languages, laid out by HarfBuzz, which Chrome and Firefox use too. Shorter is better.</p>
+<p>Ferristype exists because of <a href="https://moonotype.jross.dev/">Moonotype</a>, James Ross's font that runs Lua. These are the programs Moonotype measures itself with, in both languages, laid out by HarfBuzz, which Chrome and Firefox use too. Shorter is better, and each pair of bars has its own scale.</p>
 <p class="key"><span class="ours">Ferristype</span><span>Moonotype</span></p>
 <dl class="race">
-<dt>Squares of 1 to 5</dt><dd><div class="bar ours" style="--ms: 0.09">0.09 ms</div><div class="bar" style="--ms: 0.21">0.21 ms</div></dd>
-<dt>FizzBuzz to 15</dt><dd><div class="bar ours" style="--ms: 0.31">0.31 ms</div><div class="bar" style="--ms: 0.42">0.42 ms</div></dd>
-<dt>Fibonacci below 1,000</dt><dd><div class="bar ours" style="--ms: 0.26">0.26 ms</div><div class="bar" style="--ms: 0.43">0.43 ms</div></dd>
-<dt>Primes up to 20</dt><dd><div class="bar ours" style="--ms: 0.52">0.52 ms</div><div class="bar" style="--ms: 1.25">1.25 ms</div></dd>
-<dt>Recursive factorial</dt><dd><div class="bar ours" style="--ms: 0.24">0.24 ms</div><div class="bar" style="--ms: 0.48">0.48 ms</div></dd>
-<dt>Sorting 5 numbers</dt><dd><div class="bar ours" style="--ms: 0.40">0.40 ms</div><div class="bar" style="--ms: 0.69">0.69 ms</div></dd>
-<dt>Collatz from 27</dt><dd><div class="bar ours" style="--ms: 1.07">1.07 ms</div><div class="bar" style="--ms: 1.72">1.72 ms</div></dd>
+<dt>Squares of 1 to 5</dt><dd><div class="bar ours" style="--part: 1.000">81 µs</div><div class="bar" style="--part: 0.938">76 µs</div></dd>
+<dt>FizzBuzz to 15</dt><dd><div class="bar ours" style="--part: 1.000">263 µs</div><div class="bar" style="--part: 0.920">242 µs</div></dd>
+<dt>Fibonacci below 1,000</dt><dd><div class="bar ours" style="--part: 1.000">221 µs</div><div class="bar" style="--part: 0.805">178 µs</div></dd>
+<dt>Primes up to 20</dt><dd><div class="bar ours" style="--part: 0.880">402 µs</div><div class="bar" style="--part: 1.000">457 µs</div></dd>
+<dt>Recursive factorial</dt><dd><div class="bar ours" style="--part: 0.922">190 µs</div><div class="bar" style="--part: 1.000">206 µs</div></dd>
+<dt>Sorting 5 numbers</dt><dd><div class="bar ours" style="--part: 1.000">331 µs</div><div class="bar" style="--part: 0.994">329 µs</div></dd>
+<dt>Collatz from 27</dt><dd><div class="bar ours" style="--part: 1.000">793 µs</div><div class="bar" style="--part: 0.791">627 µs</div></dd>
 </dl>
-<p>Ferristype needs less fuel for all of them too, and is a smaller file: 440 KiB, where Moonotype is 499 KiB.</p>
+<p>Moonotype has a fast path for simple programs like those. These are some others that we picked, and most of them do something that it does not know.</p>
+<dl class="race">
+<dt>Sum of digits</dt><dd><div class="bar ours" style="--part: 0.189">203 µs</div><div class="bar" style="--part: 1.000">1,073 µs</div></dd>
+<dt>Recursive greatest common divisor</dt><dd><div class="bar ours" style="--part: 0.172">290 µs</div><div class="bar" style="--part: 1.000">1,686 µs</div></dd>
+<dt>Recursive Fibonacci</dt><dd><div class="bar ours" style="--part: 0.122">996 µs</div><div class="bar" style="--part: 1.000">8,160 µs</div></dd>
+<dt>7 to the power of 77</dt><dd><div class="bar ours" style="--part: 0.217">488 µs</div><div class="bar" style="--part: 1.000">2,246 µs</div></dd>
+<dt>Six digit numbers</dt><dd><div class="bar ours" style="--part: 0.162">270 µs</div><div class="bar" style="--part: 1.000">1,662 µs</div></dd>
+<dt><code>&amp;&amp;</code> and <code>||</code></dt><dd><div class="bar ours" style="--part: 0.099">416 µs</div><div class="bar" style="--part: 1.000">4,185 µs</div></dd>
+<dt>Pythagorean triples</dt><dd><div class="bar ours" style="--part: 0.093">4,591 µs</div><div class="bar" style="--part: 1.000">49,402 µs</div></dd>
+<dt>Squares of odd numbers</dt><dd><div class="bar ours" style="--part: 0.129">658 µs</div><div class="bar" style="--part: 1.000">5,097 µs</div></dd>
+<dt>No loops</dt><dd><div class="bar ours" style="--part: 0.594">168 µs</div><div class="bar" style="--part: 1.000">283 µs</div></dd>
+</dl>
+<p>Ferristype is a smaller file too: 449 KiB, where Moonotype is 628 KiB. <a href="https://github.com/WalshyDev/ferristype#speed">The source</a> has how much fuel each program needs.</p>
 </section>
 
 <section>

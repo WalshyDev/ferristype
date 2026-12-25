@@ -4,9 +4,9 @@
 //!
 //!     entry, instructions, frame, variables, accumulator, wall, line counter, output
 //!
-//! One instruction is hot, which is a glyph of its own. The lookup that runs instructions sweeps over the line from left to
-//! right like any other, runs the hot one, and makes the next one hot, which it then gets to. So code without jumps takes
-//! one sweep, and finding the next instruction is free. Only going back to the start of a loop needs another sweep.
+//! One instruction is hot. The lookup that runs instructions sweeps over the line from left to right like any other, and each
+//! instruction runs the next one, which is right after it. Only a jump leaves a mark, on the instruction that it goes to. So
+//! code without jumps takes one sweep, and only going back to the start of a loop needs another.
 //!
 //! A variable is a tag and a value after it. Storing the accumulator puts a tag in front of it and starts a new one, so
 //! nothing has to be copied. Calls put a new frame marker behind everything, and lookups for variables start there.
@@ -40,14 +40,20 @@ const TURNS: usize = 6;
 const DRIVES: usize = 3;
 /// How many loops can follow each other at a depth before going back to the last one takes another sweep.
 const LOOPS_IN_A_ROW: usize = 8;
-/// Where the instructions that run start.
-const HOT_BLOCK: usize = 38;
+/// Where the labels start, and the instructions after them. The text and most numbers are not in the block of the labels,
+/// which every pass looks for.
+pub const LABELS_BLOCK: usize = 45;
 /// How many lines a program can print.
 pub const MAX_LINES: usize = 512;
 /// How many things that a function keeps one rule takes away.
 const FRAME_OBJECTS: usize = 8;
 /// How many names can be on both sides of an instruction that does something with two.
 pub const PAIRED: usize = 8;
+
+/// The numbers that go to the operand on the way to a variable. Any other one takes a trip of its own.
+const ONE_TRIP: [usize; 24] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 20, 24, 25, 32, 50, 60, 64, 100,
+];
 
 /// What goes in the output around a value, until it is known how long that is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,19 +271,27 @@ impl Code {
         )
     }
 
-    /// Every instruction and then every label. Ones that only differ by a name, a depth or an operator are in a row, so
+    /// Every label and then every instruction. Ones that only differ by a name, a depth or an operator are in a row, so
     /// that adding to one gives another.
     fn all() -> Vec<Code> {
         let names = || (0..NAMES).map(Tag::Name);
         let depths = || 0..BLOCKS;
-        let mut all = vec![
+        let mut all = Vec::new();
+        for label in [Code::End, Code::LoopStart] {
+            all.extend(depths().map(label));
+        }
+        all.extend((0..PENDING).map(Code::Decided));
+        all.extend((0..NAMES).map(Code::Function));
+        all.push(Code::FunctionEnd);
+
+        all.extend([
             Code::LoadNumber,
             Code::Negate,
             Code::Not,
             Code::Skip,
             Code::Argument,
             Code::Return,
-        ];
+        ]);
         all.extend([
             Code::Print,
             Code::PrintLine,
@@ -351,14 +365,50 @@ impl Code {
         all.extend((0..MARKS).map(Code::PrintMark));
         all.extend((0..NAMES).map(Code::PrintName));
         all.extend((0..NAMES).map(Code::PrintNameLine));
-
-        for label in [Code::End, Code::LoopStart] {
-            all.extend(depths().map(label));
-        }
-        all.extend((0..PENDING).map(Code::Decided));
-        all.extend((0..NAMES).map(Code::Function));
-        all.push(Code::FunctionEnd);
         all
+    }
+}
+
+/// The marks that most searches look for, and then the labels, which are the first codes.
+///
+/// HarfBuzz has a quick way to see if a glyph is in a set when all of the set is within 512 glyphs, and a slow one
+/// otherwise. So these are all in a row, after the ones of [`Cells`].
+#[derive(Clone, Copy)]
+pub struct Marks {
+    frames: Family,
+    waiting_frames: Family,
+    tags: Family,
+    arrays: Family,
+    argument: Glyph,
+    begun: Family,
+    halted: Glyph,
+    calling: Family,
+    back: Family,
+    returning: Family,
+    paused: Glyph,
+    code: Family,
+}
+
+impl Marks {
+    /// How many there are before the labels.
+    pub const BEFORE_LABELS: usize =
+        3 * CALLS + TAGS + NAMES + PARENS + NAMES * PARENS + 2 * BLOCKS + ["argument", "halted", "paused"].len();
+
+    pub fn new(glyphs: &mut Glyphs) -> Self {
+        Self {
+            frames: glyphs.marks("frame", CALLS),
+            waiting_frames: glyphs.marks("waiting frame", CALLS),
+            tags: glyphs.marks("tag", TAGS),
+            arrays: glyphs.marks("array", NAMES),
+            argument: glyphs.mark("argument"),
+            begun: glyphs.marks("begun call", PARENS),
+            halted: glyphs.mark("halted"),
+            calling: glyphs.marks("calling", NAMES * PARENS),
+            back: glyphs.marks("back", 2 * BLOCKS),
+            returning: glyphs.marks("returning", CALLS),
+            paused: glyphs.mark("paused"),
+            code: glyphs.marks("code", Code::all().len()),
+        }
     }
 }
 
@@ -423,7 +473,10 @@ struct Builder<'a> {
     cells: &'a Cells,
     codes: BTreeMap<Code, usize>,
     code: Family,
+    /// The instructions, without the labels before them.
     hot: Family,
+    /// The instruction that a jump goes to, until it runs.
+    target: Family,
     tags: Family,
     frames: Family,
     waiting_frames: Family,
@@ -438,9 +491,8 @@ struct Builder<'a> {
     halted: Glyph,
     entry: Glyph,
     seeking: Seeking,
-    /// Makes the instruction after a label or an instruction hot.
-    heat: Lookup,
-    cool: Lookup,
+    /// Makes an instruction the target of a jump.
+    aim: Lookup,
     /// Pauses right after an instruction or a label. The mark for that always goes after something, because Core Text only
     /// gets the place of a glyph back that was taken away if the glyph before it turns into more.
     pause: Lookup,
@@ -548,9 +600,8 @@ impl AtFrame {
 /// Lookups for the instructions that need a variable or a number.
 struct OnVariables {
     on_variables: Lookup,
-    on_number: Lookup,
-    /// Loads a variable and does something to it with the operand, and stores the result if it should.
-    into_variable: Lookup,
+    /// Rules that start at an instruction with a number.
+    on_numbers: Vec<Rule>,
     /// Copies the accumulator to the variable that it starts at.
     put: Lookup,
 }
@@ -558,55 +609,62 @@ struct OnVariables {
 /// Lookups that go on after an instruction, by how many more can run inside of it.
 #[derive(Clone, Copy)]
 struct Onward {
-    /// Makes the next instruction hot, and runs it.
+    /// Runs the next instruction.
     next: Lookup,
-    /// Runs the instruction that is hot already, which is somewhere to the right. Without this, jumps have to pause.
+    /// Runs the target of a jump, which is somewhere to the right. Without this, jumps have to pause.
     resume: Option<Lookup>,
 }
 
 /// Lookups that go to a place further right.
 #[derive(Clone, Copy)]
 struct Jump {
-    /// Makes the instruction there hot.
-    heat: Lookup,
+    /// Makes the instruction there the target.
+    aim: Lookup,
     /// Leaves that for the next sweep.
     pause: Lookup,
 }
 
 impl Vm {
     pub fn new(glyphs: &mut Glyphs, gsub: &mut Gsub, cells: &Cells) -> Self {
+        let Marks {
+            frames,
+            waiting_frames,
+            tags,
+            arrays,
+            argument,
+            begun,
+            halted,
+            calling,
+            back,
+            returning,
+            paused,
+            code,
+        } = cells.marks;
         let codes: BTreeMap<Code, usize> = Code::all()
             .into_iter()
             .enumerate()
             .map(|(index, code)| (code, index))
             .collect();
         let labels = codes.keys().filter(|code| code.is_label()).count();
-        let instructions = codes.len() - labels;
-        // every pass looks for the labels at the end of these and for the hot ones, so those are in blocks that the text
-        // and most numbers are not in
-        glyphs.skip_to_block(HOT_BLOCK, codes.len());
-        let code = glyphs.marks("code", codes.len());
-        let calls = NAMES * PARENS;
-        let [resume, calling] = [("resume", CALLS), ("calling", calls)].map(|(name, len)| glyphs.marks(name, len));
+        let hot = code.part(labels..codes.len());
         let seeking = Seeking {
-            resume,
+            resume: glyphs.marks("resume", CALLS),
             calling,
-            back: glyphs.marks("back", 2 * BLOCKS),
-            returning: glyphs.marks("returning", CALLS),
+            back,
+            returning,
             buried: glyphs.marks("buried", CALLS),
-            paused: glyphs.mark("paused"),
+            paused,
             spent: glyphs.mark("no longer paused"),
             filled: glyphs.marks("filled", NAMES),
         };
-        let hot = glyphs.marks("hot", instructions);
+        let target = glyphs.marks("target", hot.len());
 
-        let heat = gsub.shift("heat", vec![(code.range(0..instructions), code.distance_to(hot))]);
-        let cool = gsub.shift("cool", vec![(hot.into(), hot.distance_to(code))]);
-        let cold = code.range(0..instructions);
+        let aim = gsub.shift("aim", vec![(hot.into(), hot.distance_to(target))]);
+        let cold = Set::from(hot);
         let places = Set::from(code);
         let pause = places.iter().map(|glyph| (glyph, [glyph, seeking.paused]));
         let pause = gsub.replace("pause", pause.collect::<Vec<_>>());
-        let after = gsub.rules("after", Some(cold.clone()), vec![rule![code, cold].run(1, heat)]);
+        let after = gsub.rules("after", Some(cold.clone()), vec![rule![code, cold].run(1, aim)]);
 
         let mut builder = Builder {
             gsub,
@@ -614,22 +672,22 @@ impl Vm {
             codes,
             code,
             hot,
-            tags: glyphs.marks("tag", TAGS),
-            frames: glyphs.marks("frame", CALLS),
-            waiting_frames: glyphs.marks("waiting frame", CALLS),
-            arrays: Arrays::new(glyphs),
-            argument: glyphs.mark("argument"),
-            begun: glyphs.marks("begun call", PARENS),
+            target,
+            tags,
+            frames,
+            waiting_frames,
+            arrays: Arrays::new(glyphs, arrays),
+            argument,
+            begun,
             lines: glyphs.marks("lines", MAX_LINES),
             cursor: glyphs.mark("cursor"),
             line: glyphs.mark("line"),
             minus: glyphs.mark("minus"),
             marks: glyphs.marks("mark", MARKS),
-            halted: glyphs.mark("halted"),
+            halted,
             entry: glyphs.mark("entry"),
             seeking,
-            heat,
-            cool,
+            aim,
             pause,
             after,
             go_on: after,
@@ -715,6 +773,7 @@ impl Vm {
         let more = set![
             numbers,
             cells.operand,
+            cells.literal,
             self.arrays.all(),
             self.tags,
             self.frames,
@@ -730,6 +789,31 @@ impl Vm {
     }
 }
 
+/// Branches that look for the same values in the accumulator.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BranchKind {
+    OnFalse,
+    OnTrue,
+    OnZero,
+    OnNonzero,
+    OnEmpty(bool),
+    Step,
+}
+
+impl BranchKind {
+    fn of(code: Code) -> Self {
+        match code {
+            Code::IfFalse(_) | Code::And(_) | Code::ExitIfFalse(_) => Self::OnFalse,
+            Code::Or(_) => Self::OnTrue,
+            Code::IfZero(_) | Code::ExitIfZero(_) => Self::OnZero,
+            Code::IfNonzero(_) | Code::ExitIfNonzero(_) => Self::OnNonzero,
+            Code::ExitIfEmpty(_, can_end) => Self::OnEmpty(can_end),
+            Code::Step(..) => Self::Step,
+            _ => unreachable!("{code:?} does not look at the accumulator"),
+        }
+    }
+}
+
 /// Whether an instruction is one of a kind.
 type IsKind = fn(Code) -> bool;
 
@@ -740,14 +824,14 @@ impl Builder<'_> {
 
     fn hot(&self, code: Code) -> Glyph {
         assert!(!code.is_label(), "{code:?} cannot run");
-        self.hot.at(self.codes[&code])
+        self.code.at(self.codes[&code])
     }
 
     fn all_hot(&self, test: impl Fn(Code) -> bool) -> Vec<(Code, Glyph)> {
         self.codes
             .iter()
             .filter(|(code, _)| !code.is_label() && test(**code))
-            .map(|(code, index)| (*code, self.hot.at(*index)))
+            .map(|(code, index)| (*code, self.code.at(*index)))
             .collect()
     }
 
@@ -782,20 +866,12 @@ impl Builder<'_> {
     /// Runs the hot instruction, and the ones after it as far as one go can get.
     fn run(&mut self, halt: Lookup) -> Lookup {
         let actions = self.variables();
-        let kinds: [(IsKind, Vec<Lookup>); 5] = [
+        let kinds: [(IsKind, Lookup); 3] = [
             (
                 |code| code.is_on_variables() && !matches!(code, Code::Step(..)),
-                vec![actions.on_variables],
+                actions.on_variables,
             ),
-            (
-                |code| matches!(code, Code::LoadNumber | Code::OpNumber(_)),
-                vec![actions.on_number],
-            ),
-            (
-                |code| matches!(code, Code::Into(..) | Code::LoadThen(..)),
-                vec![actions.on_number, actions.into_variable],
-            ),
-            (Code::is_on_accumulator, vec![self.accumulator(actions.put)]),
+            (Code::is_on_accumulator, self.accumulator(actions.put)),
             (
                 |code| {
                     matches!(
@@ -807,12 +883,12 @@ impl Builder<'_> {
                             | Code::NewLine
                     )
                 },
-                vec![self.others()],
+                self.others(),
             ),
         ];
-        let simple = kinds.map(|(is_kind, lookups)| {
+        let simple = kinds.map(|(is_kind, action)| {
             let hot: Set = self.all_hot(is_kind).into_iter().map(|(_, hot)| hot).collect();
-            (hot, lookups)
+            rule![hot].run(0, action)
         });
         let step: Set = self
             .all_hot(|code| matches!(code, Code::Step(..)))
@@ -851,7 +927,8 @@ impl Builder<'_> {
             let onward = self.onward(run);
             let mut rules: Vec<Rule> = simple
                 .iter()
-                .map(|(hot, lookups)| rule![hot].run_all(0, lookups.iter().copied()).run(0, onward.next))
+                .chain(&actions.on_numbers)
+                .map(|rule| rule.clone().run(0, onward.next))
                 .collect();
             rules.push(rule![hot_arrays].run(0, on_arrays).run(0, onward.next));
             rules.push(
@@ -876,7 +953,7 @@ impl Builder<'_> {
         let Seeking { paused, spent, .. } = self.seeking;
         // HarfBuzz gives up on a rule that adds many glyphs, and this must not run twice when it does
         let spend = self.change_to("go on", paused, spent);
-        let rule = rule![paused, self.cold()].run(0, spend).run(1, self.heat);
+        let rule = rule![paused, self.cold()].run(0, spend);
         let rule = rule.run_all(1, run).run(0, self.cells.delete);
         self.gsub.rules("go", Some(set![paused, self.cold()]), vec![rule])
     }
@@ -885,12 +962,14 @@ impl Builder<'_> {
         let cold = self.cold();
         let next = rule![self.hot, cold];
         let next = match run {
-            Some(run) => next.run(1, self.heat).run(0, self.cool).run(1, run),
-            None => next.run(0, self.cool).run(0, self.pause),
+            Some(run) => next.run(1, run),
+            None => next.run(0, self.pause),
         };
+        let distance = self.target.distance_to(self.hot);
+        let reached = self.gsub.shift("reached", vec![(self.target.into(), distance)]);
         let resume = run.map(|run| {
-            let resume = rule![self.code, self.hot].run(1, run);
-            self.gsub.rules("resume", Some(self.hot.into()), vec![resume])
+            let resume = rule![self.code, self.target].run(1, reached).run(1, run);
+            self.gsub.rules("resume", Some(self.target.into()), vec![resume])
         });
         Onward {
             next: self.gsub.rules("next", Some(cold), vec![next]),
@@ -952,20 +1031,31 @@ impl Builder<'_> {
                 _ => unreachable!("only these were asked for"),
             };
             let load = at_frame.action(self, Action::Load, Tag::Name(name));
-            let rule = rule![hot, operand, frames.clone()]
-                .run(2, load)
-                .run(1, self.cells.operand_ops[&op])
-                .run_all(1, store);
-            into.push(rule);
+            let operation = self.cells.operand_ops[&op];
+            let (operand, frames) = (operand.clone(), frames.clone());
+            into.push(move |number: Option<Lookup>| {
+                rule![hot, operand, frames]
+                    .run_all(1, number)
+                    .run(2, load)
+                    .run(1, operation)
+                    .run_all(1, store)
+            });
         }
 
-        let on_number = self.numbers();
-        let operand = set![frames, operand];
+        let filter = set![frames, operand];
+        let mut into_variable = |name: String, number: Option<Lookup>| {
+            let rules = into.iter().map(|rule| rule(number)).collect();
+            self.gsub.rules(name, Some(filter.clone()), rules)
+        };
+        let with_number = ONE_TRIP.map(|number| {
+            let add = (number > 0).then(|| self.cells.add[number]);
+            (number, into_variable(format!("into variable with {number}"), add))
+        });
+        let into_variable = into_variable("into variable".to_owned(), None);
         OnVariables {
             put: at_frame.put,
             on_variables: self.gsub.rules("variables", Some(frames), rules),
-            into_variable: self.gsub.rules("into variable", Some(operand), into),
-            on_number,
+            on_numbers: self.numbers(into_variable, &with_number),
         }
     }
 
@@ -1177,15 +1267,16 @@ impl Builder<'_> {
         self.gsub.rules("count down", None, rules)
     }
 
-    /// Instructions with a number right after them. Small ones go to the operand, which is close to everything else.
-    fn numbers(&mut self) -> Lookup {
+    /// Rules for the instructions with a number right after them. Small ones go to the operand, which is close to everything else.
+    fn numbers(&mut self, into_variable: Lookup, with_number: &[(usize, Lookup)]) -> Vec<Rule> {
         let var = self.cells.var;
-        let operand = self.cells.operand;
+        let (operand, literal) = (self.cells.operand, self.cells.literal);
+        let small = literal.range(0..1000);
         let mut send = |name: String, then: Option<Lookup>| {
             let rules = (0..1000)
                 .map(|value| {
-                    rule![var.small.at(value), operand]
-                        .run(1, self.cells.add[value])
+                    rule![literal.at(value), operand]
+                        .run_all(1, (value > 0).then(|| self.cells.add[value]))
                         .run_all(1, then)
                 })
                 .collect();
@@ -1199,19 +1290,37 @@ impl Builder<'_> {
             .map(|(&op, &lookup)| (op, send(format!("{op:?} number"), Some(lookup))))
             .collect();
 
-        let mut rules = vec![rule![self.hot(Code::LoadNumber), var.first()].run(1, self.cells.load)];
+        let any = set![literal, var.top];
+        let mut rules = vec![rule![self.hot(Code::LoadNumber), any].run(1, self.cells.load)];
+        // comparing to `true` is rare, so the operations do not know this kind
+        let distance = var.small.distance_to(literal);
+        let special = literal.range(1000..literal.len());
+        let to_special = self.gsub.shift("literal to value", vec![(special.clone(), -distance)]);
+        let from_special = self.gsub.shift("value to literal", vec![(var.any_special(), distance)]);
         for (op, lookup) in by_op {
             let hot = self.hot(Code::OpNumber(op));
-            rules.push(rule![hot, var.number()].run(1, lookup));
-            rules.push(rule![hot, var.first()].run(1, self.cells.ops[&op]));
+            let operate = self.cells.ops[&op];
+            rules.push(rule![hot, small].run(1, lookup));
+            rules.push(rule![hot, var.top].run(1, operate));
+            rules.push(
+                rule![hot, special]
+                    .run(1, to_special)
+                    .run(1, operate)
+                    .run(1, from_special),
+            );
         }
         let into: Set = self
             .all_hot(|code| matches!(code, Code::Into(..) | Code::LoadThen(..)))
             .into_iter()
             .map(|(_, hot)| hot)
             .collect();
-        rules.push(rule![into, var.number()].run(1, to_operand));
-        self.gsub.rules("numbers", None, rules)
+        rules.extend(
+            with_number
+                .iter()
+                .map(|&(number, lookup)| rule![into, literal.at(number)].run(0, lookup)),
+        );
+        rules.push(rule![into, small].run(1, to_operand).run(0, into_variable));
+        rules
     }
 
     /// Instructions that only need the accumulator.
@@ -1375,7 +1484,7 @@ impl Builder<'_> {
 
     // ---- jumps ------------------------------------------------------------------------------------------------------
 
-    /// Lookups that make the instruction hot that something further to the right goes on with.
+    /// Lookups that mark the instruction that something further to the right goes on with.
     fn jumps(&mut self) -> BTreeMap<Code, Jump> {
         let mut jumps = BTreeMap::new();
         let mut made: BTreeMap<Vec<Code>, Jump> = BTreeMap::new();
@@ -1405,16 +1514,16 @@ impl Builder<'_> {
             let jump = made.get(&targets).copied().unwrap_or_else(|| {
                 let name = format!("jump to {:?}", targets[0]);
                 let places: Set = targets.iter().map(|&target| self.glyph(target)).collect();
-                let [heat, pause] = if matches!(code, Code::Continue(_)) {
-                    [self.heat, pause_before]
+                let [aim, pause] = if matches!(code, Code::Continue(_)) {
+                    [self.aim, pause_before]
                 } else {
                     [self.after, self.pause]
                 };
-                let [heat, pause] = [heat, pause].map(|enter| {
-                    let rule = rule![self.hot, places.clone()].run(1, enter).run(0, self.cool);
+                let [aim, pause] = [aim, pause].map(|enter| {
+                    let rule = rule![self.hot, places.clone()].run(1, enter);
                     self.gsub.rules(name.clone(), Some(places.clone()), vec![rule])
                 });
-                Jump { heat, pause }
+                Jump { aim, pause }
             });
             made.insert(targets, jump);
             jumps.insert(code, jump);
@@ -1445,12 +1554,14 @@ impl Builder<'_> {
         let forget = self.change_to("forget that it is done", acc.special(DONE), acc.special(UNIT));
         let is_done = Set::from(acc.special(DONE));
         let not_done = self.cells.acc_first().minus(&is_done);
+        let any_value = self.cells.acc_first();
+        let panics = Set::from(self.cells.panics);
         let mut all = Vec::new();
-        let mut rules = Vec::new();
-        let mut conditional = Vec::new();
+        let mut by_kind: Vec<(BranchKind, Vec<Set>, Vec<Rule>)> = Vec::new();
         for (&code, jump) in jumps {
             let hot = self.hot(code);
-            let jump = if onward.resume.is_some() { jump.heat } else { jump.pause };
+            let jump = if onward.resume.is_some() { jump.aim } else { jump.pause };
+            let mut first = None;
             let (jumps_on, goes_on) = match code {
                 Code::IfFalse(_) | Code::And(_) | Code::ExitIfFalse(_) => (no.clone(), yes.clone()),
                 Code::IfZero(_) | Code::ExitIfZero(_) => (zero.clone(), nonzero.clone()),
@@ -1458,8 +1569,9 @@ impl Builder<'_> {
                 Code::Or(_) => (yes.clone(), no.clone()),
                 Code::ExitIfEmpty(_, true) => (below.clone(), not_below.clone()),
                 Code::ExitIfEmpty(_, false) => {
-                    rules.push(rule![hot, not_below.minus(&zero)].run(1, one_less).run(0, onward.next));
-                    (set![zero, below], zero.clone())
+                    let turns = not_below.minus(&zero);
+                    first = Some(rule![hot, turns].run(1, one_less).run(0, onward.next));
+                    (set![zero, below], turns)
                 }
                 Code::Step(..) => (is_done.clone(), not_done.clone()),
                 _ => {
@@ -1467,34 +1579,56 @@ impl Builder<'_> {
                     continue;
                 }
             };
-            conditional.push(hot);
+            let wrong = any_value.minus(&set![jumps_on, goes_on]);
+
             // the loop around this one looks for the same thing
-            let forget = matches!(code, Code::Step(..)).then_some(forget);
+            let is_step = matches!(code, Code::Step(..));
             let jumps = rule![hot, jumps_on]
-                .run_all(1, forget)
+                .run_all(1, is_step.then_some(forget))
                 .run(0, jump)
                 .run_all(0, onward.resume);
-            let goes_on = rule![hot, goes_on].run(0, onward.next);
+            let goes_on = first.unwrap_or_else(|| rule![hot, goes_on].run(0, onward.next));
             let is_loop = matches!(
                 code,
-                Code::ExitIfFalse(_) | Code::ExitIfZero(_) | Code::ExitIfNonzero(_) | Code::Step(..)
+                Code::ExitIfFalse(_)
+                    | Code::ExitIfZero(_)
+                    | Code::ExitIfNonzero(_)
+                    | Code::ExitIfEmpty(..)
+                    | Code::Step(..)
             );
-            rules.extend(if is_loop { [goes_on, jumps] } else { [jumps, goes_on] });
+            let mut rules = if is_loop {
+                vec![goes_on, jumps]
+            } else {
+                vec![jumps, goes_on]
+            };
+            rules.push(rule![hot, panics].run(0, halt));
+            if wrong.len() > 0 {
+                rules.push(rule![hot, wrong].run(0, mismatch).run(0, onward.next));
+            }
+
+            let kind = BranchKind::of(code);
+            let at = by_kind.iter().position(|(other, ..)| *other == kind);
+            let at = at.unwrap_or_else(|| {
+                by_kind.push((kind, Vec::new(), Vec::new()));
+                by_kind.len() - 1
+            });
+            by_kind[at].1.push(hot.into());
+            by_kind[at].2.extend(rules);
         }
 
-        let conditional: Set = conditional.into_iter().collect();
-        let steps = self.all_hot(|code| matches!(code, Code::Step(..)));
-        let steps: Set = steps.into_iter().map(|(_, hot)| hot).collect();
-        rules.push(rule![conditional, self.cells.panics].run(0, halt));
-        rules.push(
-            rule![conditional, self.cells.acc_first()]
-                .run(0, mismatch)
-                .run(0, onward.next),
-        );
-        let filter = set![self.cells.acc_first(), self.cells.panics];
-        let decide = self.gsub.rules("branch", Some(filter), rules);
-        all.push(rule![conditional.minus(&steps)].run(0, decide));
-        (all, decide)
+        // Each kind has a lookup of its own. With more than four rules for an instruction, HarfBuzz looks for the
+        // accumulator once more before it tries any of them, and mixing kinds splits what they look for into many.
+        let filter = set![any_value, panics];
+        let mut decide_step = None;
+        for (kind, hot, rules) in by_kind {
+            let decide = self.gsub.rules("branch", Some(filter.clone()), rules);
+            if kind == BranchKind::Step {
+                decide_step = Some(decide);
+            } else {
+                all.push(rule![Set::all(&hot)].run(0, decide));
+            }
+        }
+        (all, decide_step.expect("loops have steps"))
     }
 
     /// Takes one off an accumulator that is above zero, starting at its first glyph.
@@ -1530,7 +1664,7 @@ impl Builder<'_> {
         let stop = self.frame_marks();
         let inserts: Vec<_> = stop.iter().map(|frame| (frame, [self.halted, frame])).collect();
         let insert = self.gsub.replace("halted", inserts);
-        let halt = rule![self.hot, stop].run(1, insert).run(0, self.cool);
+        let halt = rule![self.hot, stop].run(1, insert);
         self.gsub.rules("halt", Some(stop), vec![halt])
     }
 
@@ -1541,8 +1675,8 @@ impl Builder<'_> {
         let back = self.gsub.shift(
             "go back",
             vec![(
-                self.hot.range(backs..backs + 2 * BLOCKS),
-                i32::from(self.seeking.back.at(0)) - i32::from(self.hot.at(backs)),
+                self.code.range(backs..backs + 2 * BLOCKS),
+                i32::from(self.seeking.back.at(0)) - i32::from(self.code.at(backs)),
             )],
         );
         // nothing else in a `loop` has to look at the accumulator, so this has to notice that the program panicked
@@ -1634,8 +1768,8 @@ impl Builder<'_> {
         let calling = self.gsub.shift(
             "calling",
             vec![(
-                self.hot.range(first..first + calling.len()),
-                i32::from(calling.at(0)) - i32::from(self.hot.at(first)),
+                self.code.range(first..first + calling.len()),
+                i32::from(calling.at(0)) - i32::from(self.code.at(first)),
             )],
         );
         let stop = self.frame_marks();
@@ -1645,7 +1779,7 @@ impl Builder<'_> {
                 let calls: Set = (0..PARENS).map(|depth| self.hot(Code::Call(name, depth))).collect();
                 let target: Set = self.glyph(Code::Function(name)).into();
                 let rules = vec![
-                    rule![calls, target].run(1, self.pause).run(0, self.cool),
+                    rule![calls, target].run(1, self.pause),
                     rule![calls].back([target.clone()]).run(0, calling),
                     rule![calls].run(0, unknown),
                 ];
@@ -1716,7 +1850,7 @@ impl Builder<'_> {
                 "to call",
                 Some(set![resume, stop]),
                 vec![
-                    rule![hot, resume].run(1, self.go_on).run(0, self.cool),
+                    rule![hot, resume].run(1, self.go_on),
                     rule![hot, stop].run(0, returning),
                 ],
             );
@@ -1752,7 +1886,7 @@ impl Builder<'_> {
     }
 
     fn cold(&self) -> Set {
-        self.code.range(0..self.hot.len())
+        self.hot.into()
     }
 
     /// Places that something further right can want to go to.
@@ -1783,7 +1917,7 @@ impl Builder<'_> {
         let cool_return = self.change_to("cool return", returning, self.glyph(Code::Return));
 
         let cold = self.cold();
-        let enter = rule![self.code, cold].run(1, self.heat).run(1, run);
+        let enter = rule![self.code, cold].run(1, run);
         let enter = self.gsub.rules("enter", Some(cold), vec![enter]);
         Steps {
             cool,
@@ -1979,6 +2113,7 @@ mod tests {
             for part in parts {
                 match part {
                     Part::Do(code) => line.push(self.vm.glyph(*code)),
+                    Part::Number(number @ 0..1000) => line.push(self.cells.literal.at(*number as usize)),
                     Part::Number(number) => line.extend(self.cells.var.encode(Shown::Number((*number).into()))),
                 }
             }

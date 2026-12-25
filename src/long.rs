@@ -67,13 +67,8 @@ impl Cells {
         let divide = quick::operation(&long, gsub, Op::Div, divide);
         let remainder = quick::operation(&long, gsub, Op::Rem, remainder);
 
-        // after a panic the accumulator can be anything, and working on that might never end
         for (op, lookup) in [(Op::Mul, multiply), (Op::Div, divide), (Op::Rem, remainder)] {
-            let first = self.var.first();
-            let rules = vec![rule![first, self.panics], rule![first].run(0, lookup)];
-            let filter = set![self.panics, self.acc_head];
-            self.ops
-                .insert(op, gsub.rules(format!("{op:?} unless panicked"), Some(filter), rules));
+            self.ops.insert(op, lookup);
         }
     }
 }
@@ -120,7 +115,7 @@ fn squares(cells: &Cells, gsub: &mut Gsub, places: &[Family; 5]) -> Vec<[Lookup;
 
 /// Runs a lookup at the head from the right-hand side of the operation.
 pub(crate) fn at_head(cells: &Cells, gsub: &mut Gsub, name: &str, lookup: Lookup) -> Lookup {
-    let from = set![cells.var.small, cells.var.top];
+    let from = cells.right_first();
     let (head, signs) = (Set::from(cells.acc_head), Set::from(cells.signs));
     gsub.rules(
         format!("at head: {name}"),
@@ -260,7 +255,7 @@ impl<'a> Long<'a> {
             "load y",
             None,
             vec![
-                rule![var.small].run(0, parts.load_groups[0]),
+                rule![cells.right(0..1000)].run(0, parts.load_groups[0]),
                 Rule::new(var.wide())
                     .run(3, parts.load_groups[0])
                     .run(2, parts.load_groups[1])
@@ -298,7 +293,7 @@ impl<'a> Long<'a> {
             at_head(cells, gsub, "sign of y", sign_of_y),
             at_head(cells, gsub, "split y", split_y),
         ];
-        gsub.rules("unpack", None, vec![rule![set![var.small, var.top]].run_all(0, steps)])
+        gsub.rules("unpack", None, vec![rule![cells.right_first()].run_all(0, steps)])
     }
 
     /// The first half of the workspace.
@@ -320,7 +315,7 @@ impl<'a> Long<'a> {
 
     /// Applies the signs that were put aside, and turns the groups back into a number.
     fn pack(&self, gsub: &mut Gsub, name: &str, settle: Lookup, is_negative: [bool; 3]) -> Lookup {
-        let from = set![self.cells.var.small, self.cells.var.top];
+        let from = self.cells.right_first();
         let (delete, negate) = (self.cells.delete, self.parts.negate);
         let [x, y] = [0, 1].map(|side| Set::from(self.signs.at(side)));
         let panics = self.cells.panics;
@@ -507,7 +502,7 @@ impl<'a> Long<'a> {
         gsub.rules(
             "long multiply",
             None,
-            vec![rule![set![cells.var.small, cells.var.top]].run_all(0, steps)],
+            vec![rule![cells.right_first()].run_all(0, steps)],
         )
     }
 
@@ -518,7 +513,7 @@ impl<'a> Long<'a> {
         let quick = self.divide_quickly(gsub, is_remainder);
         let slow = self.divide_slowly(gsub, is_remainder);
 
-        let from = set![cells.var.small, cells.var.top];
+        let from = cells.right_first();
         let signs = if is_remainder {
             [true, false, true]
         } else {

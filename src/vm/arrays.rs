@@ -38,9 +38,10 @@ struct Actions {
 }
 
 impl Arrays {
-    pub fn new(glyphs: &mut Glyphs) -> Self {
+    /// The names are apart from the rest, next to the other marks that searches look for.
+    pub fn new(glyphs: &mut Glyphs, names: Family) -> Self {
         Self {
-            names: glyphs.marks("array", NAMES),
+            names,
             forgotten: glyphs.mark("old array"),
             items: glyphs.marks("item", ITEMS),
             lengths: glyphs.marks("array length", ITEMS + 1),
