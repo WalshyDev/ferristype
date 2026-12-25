@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snake, played by a font</title>
+<meta name="description" content="Snake, written in one line of Rust and played by the font it is set in.">
+<meta name="color-scheme" content="light dark">
+<link rel="canonical" href="https://ferristype.walshy.dev/play">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://ferristype.walshy.dev/play">
+<meta property="og:title" content="Snake, played by a font">
+<meta property="og:description" content="Snake, written in one line of Rust and played by the font it is set in.">
+<meta property="og:image" content="https://ferristype.walshy.dev/preview-snake.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A line of Rust, and the game of Snake that it draws">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="favicon.svg">
+<link rel="preload" href="Ferristype.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="play">
+<main>
+<div class="top">
+<h1>// Snake, played by a font</h1>
+<fieldset class="theme">
+<legend>Theme</legend>
+<label><input type="radio" name="theme" id="auto" checked> Auto</label>
+<label><input type="radio" name="theme" id="light"> Light</label>
+<label><input type="radio" name="theme" id="dark"> Dark</label>
+</fieldset>
+</div>
+<pre class="program board" role="img" aria-label="The game of Snake. It is drawn by the font, so its state cannot be read out." style="--rows: 11">let turns = [203, 302, 204]; let mut board = [0; 128]; let (mut head, mut food, mut time, mut size) = (34, 40, 0, 4); let mut dead = false; for turn in turns { if dead { break; } let way = turn / 100; let (mut row, mut wide, mut step) = (0, 128, 16); if way == 1 { step = 112; } else if way != 3 { row = head / 16 * 16; wide = 16; step = if way == 2 { 1 } else { 15 }; } for _ in 0..turn % 100 { head = row + (head + step) % wide; time += 1; if board[head] &gt; time { dead = true; break; } board[head] = time + size; if head == food { size += 1; while board[food] &gt; time { food = (food * 5 + 7) % 128; } } } } for i in 0..128 { if i % 16 == 0 { println!(); } if i == head { print!("◆ "); } else if board[i] &gt; time { print!("■ "); } else if i == food { print!("● "); } else { print!("· "); } } println!(); println!("score {}, {} steps left", size - 4, 450 - time); if dead { println!("game over"); }                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            </pre>
+<div class="controls">
+<div class="pad">
+<button type="button" data-way="1" aria-label="Up">↑</button>
+<button type="button" data-way="4" aria-label="Left">←</button>
+<button type="button" data-way="3" aria-label="Down">↓</button>
+<button type="button" data-way="2" aria-label="Right">→</button>
+</div>
+<div>
+<p id="status" role="status">Eat as much as you can in 450 steps. Press an arrow key to start.</p>
+<p><button type="button" id="again" class="button">Start again</button></p>
+</div>
+</div>
+<section>
+<h2>// how it works</h2>
+<p>The line above the board is the whole game: moving, eating, growing, crashing, keeping score and drawing. The font runs it.</p>
+<p>The page has a little JavaScript, because a font cannot see your keyboard. All it does is write your turns into the array at the start of the line. The font then plays the game again from the first move, every time. The page never finds out where the snake is or whether you lost. A game ends after 450 steps because a line of text only gets so much fuel.</p>
+<p><a href="index.html">See what else the font can do</a></p>
+</section>
+</main>
+<footer><p>The letters come from JetBrains Mono, under the <a href="OFL.txt">SIL Open Font License 1.1</a>. Ferristype is not affiliated with the Rust Foundation.</p></footer>
+<script src="play.js"></script>
+</body>
+</html>

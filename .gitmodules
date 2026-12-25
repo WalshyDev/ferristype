@@ -1,0 +1,4 @@
+[submodule "crates/shaper/harfbuzz"]
+	path = crates/shaper/harfbuzz
+	url = https://github.com/harfbuzz/harfbuzz
+	shallow = true

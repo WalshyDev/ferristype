@@ -1,0 +1,9 @@
+[package]
+name = "shaper"
+version = "0.1.0"
+edition = "2024"
+description = "HarfBuzz with a meter on its operation budget"
+publish = false
+
+[build-dependencies]
+cc = "1"

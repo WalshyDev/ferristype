@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferristype, a font that runs Rust</title>
+<meta name="description" content="Type a line of Rust in Ferristype and the font draws its output underneath. No JavaScript, no WebAssembly.">
+<meta name="color-scheme" content="light dark">
+<link rel="canonical" href="https://ferristype.walshy.dev/">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://ferristype.walshy.dev/">
+<meta property="og:title" content="Ferristype, a font that runs Rust">
+<meta property="og:description" content="Type a line of Rust in Ferristype and the font draws its output underneath. No JavaScript, no WebAssembly.">
+<meta property="og:image" content="https://ferristype.walshy.dev/preview.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A line of Rust, and the shaded planet that it prints">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="favicon.svg">
+<link rel="preload" href="Ferristype.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="hero">
+<div class="top">
+<h1>// Ferristype, a font that runs Rust</h1>
+<fieldset class="theme">
+<legend>Theme</legend>
+<label><input type="radio" name="theme" id="auto" checked> Auto</label>
+<label><input type="radio" name="theme" id="light"> Light</label>
+<label><input type="radio" name="theme" id="dark"> Dark</label>
+</fieldset>
+</div>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="A planet, a program you can edit" style="--rows: 15">for y in -7..=7 { for x in -15..=15 { let rim = 60 - x * x / 4 - y * y; if rim &lt; 0 { print!(" "); } else { let light = rim - x * 2 - y * 4; if light &gt; 70 { print!("█"); } else if light &gt; 45 { print!("▓"); } else if light &gt; 20 { print!("▒"); } else { print!("░"); } } } println!(); }                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  </pre>
+<div class="pitch">
+<p>That planet is not a picture. It is what the line of Rust above it prints, worked out by the font while your browser lays out the text.</p>
+<p>Click the code and change a number. This page has no JavaScript and no WebAssembly.</p>
+<p class="actions"><a class="button" href="play.html">Play Snake in a font</a> <a href="Ferristype.woff2" download>Download the font</a></p>
+</div>
+</header>
+<main>
+
+<section>
+<h2>// pictures</h2>
+<p>Every program here is text, and all of it can be edited.</p>
+<div class="gallery">
+<figure>
+<figcaption>One equation decides which characters are inside.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="A heart, a program you can edit" style="--rows: 14; --out: var(--red)">for row in 0..14 { let y = 7 - row; for x in -14..=14 { let a = x * x / 4 + y * y - 36; if a * a * a &lt;= x * x / 4 * y * y * y * 6 { print!("●"); } else { print!(" "); } } println!(); }                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              </pre>
+</figure>
+<figure>
+<figcaption>Rule 30: each cell only looks at the three above it.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Rule 30, a program you can edit" style="--rows: 14; --out: var(--blue)">let mut row = [0; 43]; row[21] = 1; for _ in 0..14 { let mut left = 0; for i in 0..43 { let here = row[i]; let right = if i &lt; 42 { row[i + 1] } else { 0 }; if here == 1 { print!("█"); } else { print!(" "); } row[i] = if left == 1 { if here + right == 0 { 1 } else { 0 } } else if here + right &gt; 0 { 1 } else { 0 }; left = here; } println!(); }                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      </pre>
+</figure>
+<figure>
+<figcaption>Pascal's triangle, showing only the odd numbers.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="A Sierpinski triangle, a program you can edit" style="--rows: 16; --out: var(--gold)">let mut row = [0; 17]; row[0] = 1; for size in 1..=16 { for _ in size..16 { print!(" "); } let mut last = 0; for i in 0..size { let here = row[i]; if here == 1 { print!("▲ "); } else { print!("  "); } row[i] = (here + last) % 2; last = here; } row[size] = 1; println!(); }                                                                                                                                                                                                                                </pre>
+</figure>
+<figure>
+<figcaption>Halve it, or triple it and add one. It always seems to end at 1.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="The Collatz sequence of 7, a program you can edit" style="--rows: 16; --out: var(--shell)">let mut n = 7; while n &gt; 1 { for _ in 0..n / 2 { print!("█"); } println!(" {n}"); n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 }; }          </pre>
+</figure>
+<figure>
+<figcaption>A ball bounces around for 40 steps and leaves a trail.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="A bouncing ball, a program you can edit" style="--rows: 8; --out: var(--violet)">let (mut x, mut y, mut right, mut down) = (3, 1, 1, 1); let mut trail = [0; 128]; for step in 1..=40 { trail[y * 16 + x] = step; x += right; y += down; if x == 0 || x == 15 { right = -right; } if y == 0 || y == 7 { down = -down; } } for i in 0..128 { let age = trail[i]; if age == 40 { print!("◆ "); } else if age &gt; 26 { print!("● "); } else if age &gt; 0 { print!("○ "); } else { print!("· "); } if i % 16 == 15 { println!(); } }                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     </pre>
+</figure>
+<figure>
+<figcaption>A sine wave made of two parabolas.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="A wave, a program you can edit" style="--rows: 9; --out: var(--blue)">for y in -4..=4 { for x in 0..48 { let half = x % 24; let hump = half * (24 - half) / 35; let wave = if x &lt; 24 { hump } else { -hump }; if wave == -y { print!("●"); } else { print!(" "); } } println!(); }                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          </pre>
+</figure>
+<figure>
+<figcaption>Change the 5 to move the baubles.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="A Christmas tree, a program you can edit" style="--rows: 10; --out: var(--green)">for row in 1..=9 { for _ in row..9 { print!(" "); } for i in 0..row * 2 - 1 { if (row * 7 + i * 3) % 5 == 0 { print!("●"); } else { print!("▲"); } } println!(); } println!("        █");          </pre>
+</figure>
+<figure>
+<figcaption>A random number generator and two characters.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="A maze, a program you can edit" style="--rows: 10; --out: var(--green)">let mut seed = 2025; for i in 1..=360 { seed = (seed * 137 + 187) % 32749; if seed / 7 % 2 == 0 { print!("╱"); } else { print!("╲"); } if i % 36 == 0 { println!(); } }                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           </pre>
+</figure>
+</div>
+</section>
+
+<section>
+<h2>// thinking</h2>
+<p>There are arrays, functions and recursion, so there are algorithms too.</p>
+<div class="gallery">
+<figure>
+<figcaption>Six queens that cannot take each other, found by backtracking.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Six queens, a program you can edit" style="--rows: 6; --out: var(--violet)">let mut rows = [0; 6]; let mut at = 0; while at &lt; 6 { let mut safe = true; for i in 0..at { let gap = (rows[at] - rows[i]).abs(); if gap == 0 || gap == at - i { safe = false; } } if safe { at += 1; if at &lt; 6 { rows[at] = 0; } } else { rows[at] += 1; while rows[at] &gt; 5 { at -= 1; rows[at] += 1; } } } for row in rows { for i in 0..6 { if i == row { print!("◆ "); } else { print!("· "); } } println!(); }                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      </pre>
+</figure>
+<figure>
+<figcaption>The Towers of Hanoi, with three discs.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Towers of Hanoi, a program you can edit" style="--rows: 7">fn hanoi(discs: i32, from: i32, to: i32) { if discs &gt; 0 { let spare = 6 - from - to; hanoi(discs - 1, from, spare); println!("disc {discs}: {from} → {to}"); hanoi(discs - 1, spare, to); } } hanoi(3, 1, 3);          </pre>
+</figure>
+<figure>
+<figcaption>An insertion sort. Put your own numbers in.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Insertion sort, a program you can edit" style="--rows: 8; --out: var(--shell)">let mut v = [7, 2, 9, 4, 1, 8, 3, 6]; for i in 1..v.len() { let mut j = i; while j &gt; 0 &amp;&amp; v[j - 1] &gt; v[j] { v.swap(j - 1, j); j -= 1; } } for x in v { for _ in 0..x { print!("██"); } println!(" {x}"); }          </pre>
+</figure>
+<figure>
+<figcaption>A crab, out for a walk.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="A crab, a program you can edit" style="--rows: 6; --out: var(--shell)">fn crab(pad: i32) { for _ in 0..pad { print!(" "); } println!("(\\/) (°,,,,°) (\\/)"); } for i in 0..6 { crab(i * (5 - i) * 3); }          </pre>
+</figure>
+<figure>
+<figcaption>Two dice, thrown 150 times.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Two dice, a program you can edit" style="--rows: 11; --out: var(--red)">let mut seed = 42; let mut count = [0; 13]; for _ in 0..150 { seed = (seed * 137 + 187) % 32749; let one = seed % 6 + 1; seed = (seed * 137 + 187) % 32749; count[one + seed % 6 + 1] += 1; } for i in 2..=12 { if i &lt; 10 { print!(" "); } print!("{i} "); for _ in 0..count[i] { print!("■"); } println!(); }                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 </pre>
+</figure>
+<figure>
+<figcaption>Pascal's triangle, in one <code>Vec</code>.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Pascal's triangle, a program you can edit" style="--rows: 9; --out: var(--gold)">let mut row = vec![1]; for size in 1..=9 { for _ in size..9 { print!("  "); } let mut last = 0; for i in 0..size { let here = row[i]; if here &lt; 10 { print!("   {here}"); } else { print!("  {here}"); } row[i] = here + last; last = here; } row.push(1); println!(); }          </pre>
+</figure>
+<figure>
+<figcaption>Counting in binary.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Counting in binary, a program you can edit" style="--rows: 16; --out: var(--green)">for n in 0..16 { let mut bit = 8; while bit &gt; 0 { if n / bit % 2 == 1 { print!("●"); } else { print!("○"); } bit /= 2; } println!(" {n}"); }          </pre>
+</figure>
+<figure>
+<figcaption>Your next interview, in the font of your choice.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="FizzBuzz, a program you can edit" style="--rows: 15">for i in 1..=15 { if i % 15 == 0 { println!("FizzBuzz"); } else if i % 3 == 0 { println!("Fizz"); } else if i % 5 == 0 { println!("Buzz"); } else { println!("{i}"); } }          </pre>
+</figure>
+<figure class="wide">
+<figcaption>Every prime below 100, by sieve.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="The sieve of Eratosthenes, a program you can edit" style="--rows: 1; --out: var(--blue)">let mut composite = [false; 100]; for n in 2..100 { if composite[n] { continue; } print!("{n} "); let mut multiple = n * n; while multiple &lt; 100 { composite[multiple] = true; multiple += n; } }                                                                                                                                                                                                                                                                                                                                                                                                                   </pre>
+</figure>
+<figure>
+<figcaption>Tuples swap without a temporary.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Fibonacci, a program you can edit" style="--rows: 1">let (mut a, mut b) = (0, 1); while a &lt; 500 { print!("{a} "); (a, b) = (b, a + b); }          </pre>
+</figure>
+<figure>
+<figcaption>Functions can call themselves.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Factorial, a program you can edit" style="--rows: 1">fn fact(n: i32) -&gt; i32 { if n &lt; 2 { 1 } else { n * fact(n - 1) } } println!("{}", fact(10));          </pre>
+</figure>
+</div>
+</section>
+
+<section>
+<h2>// it is still Rust</h2>
+<p>Integers do not quietly wrap around, and variables do not change unless you said they could.</p>
+<div class="gallery">
+<figure>
+<figcaption>Overflow panics.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Overflow, a program you can edit" style="--rows: 2">let big = 2147483647; println!("so far so good"); println!("{}", big + 1);          </pre>
+</figure>
+<figure>
+<figcaption>Add <code>mut</code> to fix this one.</figcaption>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="A missing mut, a program you can edit" style="--rows: 1">let crabs = 1; crabs = 2; println!("{crabs} crabs");          </pre>
+</figure>
+</div>
+</section>
+
+<section>
+<h2>// how fast it is</h2>
+<p>Ferristype exists because of <a href="https://moonotype.jross.dev/">Moonotype</a>, James Ross's font that runs Lua. These are the programs Moonotype measures itself with, in both languages, laid out by HarfBuzz, which Chrome and Firefox use too. Shorter is better.</p>
+<p class="key"><span class="ours">Ferristype</span><span>Moonotype</span></p>
+<dl class="race">
+<dt>Squares of 1 to 5</dt><dd><div class="bar ours" style="--ms: 0.29">0.29 ms</div><div class="bar" style="--ms: 0.26">0.26 ms</div></dd>
+<dt>FizzBuzz to 15</dt><dd><div class="bar ours" style="--ms: 0.81">0.81 ms</div><div class="bar" style="--ms: 1.29">1.29 ms</div></dd>
+<dt>Fibonacci below 1,000</dt><dd><div class="bar ours" style="--ms: 0.62">0.62 ms</div><div class="bar" style="--ms: 1.62">1.62 ms</div></dd>
+<dt>Primes up to 20</dt><dd><div class="bar ours" style="--ms: 1.13">1.13 ms</div><div class="bar" style="--ms: 3.83">3.83 ms</div></dd>
+<dt>Recursive factorial</dt><dd><div class="bar ours" style="--ms: 0.45">0.45 ms</div><div class="bar" style="--ms: 1.60">1.60 ms</div></dd>
+<dt>Sorting 5 numbers</dt><dd><div class="bar ours" style="--ms: 0.97">0.97 ms</div><div class="bar" style="--ms: 1.81">1.81 ms</div></dd>
+<dt>Collatz from 27</dt><dd><div class="bar ours" style="--ms: 1.60">1.60 ms</div><div class="bar" style="--ms: 8.42">8.42 ms</div></dd>
+</dl>
+<p>Moonotype wins the shortest program by a hair, and is a smaller file. The longer a program runs, the further Ferristype pulls ahead.</p>
+</section>
+
+<section>
+<h2>// what it knows</h2>
+<p>Integers, booleans and strings. <code>let</code>, <code>mut</code>, <code>if</code>, <code>while</code>, <code>loop</code>, <code>for</code>, <code>break</code> and <code>continue</code>. Functions. Tuples in <code>let</code>. Arrays and <code>Vec</code>, with <code>len</code>, <code>push</code> and <code>swap</code>. <code>println!</code> and <code>print!</code> with <code>{}</code> and <code>{name}</code>.</p>
+<ul>
+<li>There is no <code>match</code>, and there are no structs, traits, closures or floats.</li>
+<li>Every integer type behaves as <code>i32</code>. There is no type checker or borrow checker before a program runs.</li>
+<li>One program has room for 16 names and 24 pieces of text.</li>
+<li>A loop over an array sees changes made to that array on the way. In real Rust it goes over a copy.</li>
+<li>Programs run on fuel, and a longer line has more of it. If you see <code>error: out of fuel</code>, add spaces to the end.</li>
+</ul>
+</section>
+
+<section>
+<h2>// use it</h2>
+<p><a class="button" href="Ferristype.woff2" download>Download Ferristype.woff2</a></p>
+<pre class="css">@font-face {
+  font-family: Ferristype;
+  src: url(Ferristype.woff2) format("woff2");
+}
+
+pre {
+  font-family: Ferristype;
+  letter-spacing: 0;
+  white-space: pre;
+}</pre>
+<p>Letter spacing turns the font's rules off, and wrapping cuts a program in two, so keep both as they are here. Leave empty space below the line for the output. The font has a palette for light pages and one for dark pages.</p>
+</section>
+</main>
+<footer><p>The letters come from JetBrains Mono, under the <a href="OFL.txt">SIL Open Font License 1.1</a>. Ferristype is not affiliated with the Rust Foundation.</p></footer>
+</body>
+</html>
