@@ -1,14 +1,14 @@
 //! Draws the glyphs and writes the font file. The outlines are the ones of JetBrains Mono.
 
 use std::collections::BTreeMap;
-use std::ops::Range;
 
-use read_fonts::tables::glyf::CompositeGlyphFlags;
+use read_fonts::tables::glyf::{
+    Anchor, CompositeGlyphFlags, CurvePoint, Glyph as Outline, SimpleGlyphFlags, Transform,
+};
 use read_fonts::types::GlyphId;
 use read_fonts::{FontRef, TableProvider};
 
 use crate::bytes::Put;
-use crate::cells::Panic;
 use crate::machine::Machine;
 use crate::otl::{build_gdef, build_gpos};
 use crate::output::{ADVANCE, LINE_HEIGHT};
@@ -84,92 +84,144 @@ impl Size {
     }
 }
 
-/// The glyphs that an outline is made of, and where in it they are.
-fn parts(data: &[u8]) -> Vec<(Range<usize>, Glyph)> {
-    let word = |at: usize| u16::from_be_bytes([data[at], data[at + 1]]);
-    let mut parts = Vec::new();
-    let mut at = 10;
-    loop {
-        let flags = CompositeGlyphFlags::from_bits_truncate(word(at));
-        let has = |flag| flags.contains(flag);
-        let places = if has(CompositeGlyphFlags::ARG_1_AND_2_ARE_WORDS) {
-            4
+/// The lines and curves around each part of a glyph.
+type Contours = Vec<Vec<CurvePoint>>;
+
+fn moved(mut contours: Contours, x: i16, y: i16) -> Contours {
+    for point in contours.iter_mut().flatten() {
+        point.x += x;
+        point.y += y;
+    }
+    contours
+}
+
+/// Adds the points in the middle of two others that are not on the curve, which an outline can leave out.
+///
+/// Chrome on Windows adds up the places of those two in 16 bits to find the middle, so more than 16,384 units to the right
+/// it gets a place far to the left, and draws a line to there.
+fn with_middles(contours: Contours) -> Contours {
+    let with_middles = |contour: Vec<CurvePoint>| {
+        let next = contour.iter().cycle().skip(1);
+        let points = contour.iter().zip(next).flat_map(|(point, next)| {
+            let middle = CurvePoint {
+                x: point.x.midpoint(next.x),
+                y: point.y.midpoint(next.y),
+                on_curve: true,
+                ..*point
+            };
+            let is_left_out = !point.on_curve && !next.on_curve;
+            std::iter::once(*point).chain(is_left_out.then_some(middle))
+        });
+        points.collect()
+    };
+    contours.into_iter().map(with_middles).collect()
+}
+
+/// Writes an outline without hints, which are for the glyph numbers and tables of the source.
+fn outline(contours: &Contours) -> Vec<u8> {
+    let points: Vec<&CurvePoint> = contours.iter().flatten().collect();
+    if points.is_empty() {
+        return Vec::new();
+    }
+
+    let across = || points.iter().map(|point| point.x);
+    let up = || points.iter().map(|point| point.y);
+    let bounds = [across().min(), up().min(), across().max(), up().max()];
+    let mut bytes = Vec::new();
+    bytes.u16(contours.len() as u16);
+    for side in bounds {
+        bytes.i16(side.expect("there are points"));
+    }
+    let mut end = 0;
+    for contour in contours {
+        end += contour.len();
+        bytes.u16(end as u16 - 1);
+    }
+    bytes.u16(0);
+
+    let (across, across_flags) = steps(across(), SimpleGlyphFlags::X_SHORT_VECTOR, X_SAME);
+    let (up, up_flags) = steps(up(), SimpleGlyphFlags::Y_SHORT_VECTOR, Y_SAME);
+    for (point, (across, up)) in points.iter().zip(across_flags.into_iter().zip(up_flags)) {
+        let on_curve = if point.on_curve {
+            SimpleGlyphFlags::ON_CURVE_POINT
         } else {
-            2
+            SimpleGlyphFlags::empty()
         };
-        let scale = if has(CompositeGlyphFlags::WE_HAVE_A_SCALE) {
-            2
-        } else if has(CompositeGlyphFlags::WE_HAVE_AN_X_AND_Y_SCALE) {
-            4
-        } else if has(CompositeGlyphFlags::WE_HAVE_A_TWO_BY_TWO) {
-            8
-        } else {
-            0
-        };
-        let end = at + 4 + places + scale;
-        parts.push((at..end, word(at + 2)));
-        if !has(CompositeGlyphFlags::MORE_COMPONENTS) {
-            return parts;
+        bytes.push((on_curve | across | up).bits());
+    }
+    bytes.extend(across);
+    bytes.extend(up);
+    bytes
+}
+
+const X_SAME: SimpleGlyphFlags = SimpleGlyphFlags::X_IS_SAME_OR_POSITIVE_X_SHORT_VECTOR;
+const Y_SAME: SimpleGlyphFlags = SimpleGlyphFlags::Y_IS_SAME_OR_POSITIVE_Y_SHORT_VECTOR;
+
+/// How far it is from each point to the next one, and the flags that say how that is written.
+fn steps(
+    places: impl Iterator<Item = i16>,
+    short: SimpleGlyphFlags,
+    same: SimpleGlyphFlags,
+) -> (Vec<u8>, Vec<SimpleGlyphFlags>) {
+    let mut bytes = Vec::new();
+    let mut last = 0;
+    let flags = places.map(|place| {
+        let step = place - last;
+        last = place;
+        if step == 0 {
+            return same;
         }
 
-        at = end;
-    }
+        let Ok(size) = u8::try_from(step.unsigned_abs()) else {
+            bytes.i16(step);
+            return SimpleGlyphFlags::empty();
+        };
+
+        bytes.push(size);
+        if step > 0 { short | same } else { short }
+    });
+    let flags = flags.collect();
+    (bytes, flags)
 }
 
 /// The outline of each glyph, and how much room it takes.
 struct Outlines<'a> {
     source: FontRef<'a>,
     data: Vec<Vec<u8>>,
-    /// Where glyphs of the source went that others are made of.
-    taken: BTreeMap<u32, Glyph>,
 }
 
 impl Outlines<'_> {
-    fn raw(&self, id: u32) -> Vec<u8> {
+    /// The outline of a glyph of the source, which can be made of other glyphs.
+    fn contours(&self, id: GlyphId) -> Contours {
         let loca = self.source.loca(None).expect("the source has outlines");
         let glyf = self.source.glyf().expect("the source has outlines");
-        let start = loca.get_raw(id as usize).expect("a glyph of the source") as usize;
-        let end = loca.get_raw(id as usize + 1).expect("a glyph of the source") as usize;
-        glyf.offset_data().as_bytes()[start..end].to_vec()
-    }
-
-    /// Copies an outline without its hints, which are for the glyph numbers and tables of the source.
-    fn copy(&mut self, id: u32) -> Vec<u8> {
-        let raw = self.raw(id);
-        if raw.is_empty() {
-            return raw;
+        match loca.get_glyf(id, &glyf).expect("a glyph of the source") {
+            None => Vec::new(),
+            Some(Outline::Simple(simple)) => {
+                let mut points = simple.points();
+                let mut start = 0;
+                let contours = simple.end_pts_of_contours().iter().map(|end| {
+                    let count = usize::from(end.get()) + 1 - start;
+                    start += count;
+                    points.by_ref().take(count).collect()
+                });
+                contours.collect()
+            }
+            Some(Outline::Composite(composite)) => {
+                let parts = composite.components().flat_map(|part| {
+                    let Anchor::Offset { x, y } = part.anchor else {
+                        panic!("the source puts parts of glyphs on points");
+                    };
+                    assert_eq!(
+                        part.transform,
+                        Transform::default(),
+                        "the source only moves parts of glyphs"
+                    );
+                    moved(self.contours(part.glyph), x, y)
+                });
+                parts.collect()
+            }
         }
-
-        let word = |at: usize| u16::from_be_bytes([raw[at], raw[at + 1]]);
-        let contours = word(0) as i16;
-        if contours >= 0 {
-            let hints = 10 + 2 * contours as usize;
-            let after = hints + 2 + usize::from(word(hints));
-            return [&raw[..hints], &[0, 0], &raw[after..]].concat();
-        }
-
-        let mut bytes = raw[..10].to_vec();
-        for (range, part) in parts(&raw) {
-            let flags = CompositeGlyphFlags::from_bits_truncate(word(range.start));
-            bytes
-                .u16((flags - CompositeGlyphFlags::WE_HAVE_INSTRUCTIONS).bits())
-                .u16(self.take(u32::from(part)));
-            bytes.extend(&raw[range.start + 4..range.end]);
-        }
-        bytes
-    }
-
-    /// Adds a glyph of the source that others are made of.
-    fn take(&mut self, id: u32) -> Glyph {
-        if let Some(&glyph) = self.taken.get(&id) {
-            return glyph;
-        }
-
-        let bytes = self.copy(id);
-        let glyph = Glyph::try_from(self.data.len()).expect("there is room for parts of glyphs");
-        self.data.push(bytes);
-        self.taken.insert(id, glyph);
-        glyph
     }
 
     fn bounds(&self, glyph: Glyph) -> Option<Bounds> {
@@ -197,15 +249,12 @@ impl Outlines<'_> {
             };
         }
 
-        let mut size = Size::default();
-        for (_, part) in parts(data) {
-            let inside = self.size(part);
-            size.points += inside.points;
-            size.contours += inside.contours;
-            size.parts += 1;
-            size.depth = size.depth.max(inside.depth + 1);
+        let inside = self.size(word(12));
+        Size {
+            parts: 1,
+            depth: inside.depth + 1,
+            ..inside
         }
-        size
     }
 
     /// The biggest glyphs with an outline of their own, and the biggest ones made of others. These have to be right: Windows
@@ -217,42 +266,19 @@ impl Outlines<'_> {
         (most(simple), most(composite))
     }
 
-    /// An outline made of others, each moved to its place.
-    fn row(&self, parts: &[(Glyph, i16, i16)]) -> Vec<u8> {
-        let parts: Vec<_> = parts
-            .iter()
-            .filter_map(|part| Some((*part, self.bounds(part.0)?)))
-            .collect();
-        if parts.is_empty() {
+    /// An outline that is the same as the one of another glyph.
+    fn same(&self, glyph: Glyph) -> Vec<u8> {
+        let Some(bounds) = self.bounds(glyph) else {
             return Vec::new();
-        }
+        };
 
         let mut bytes = Vec::new();
         bytes.i16(-1);
-        let places = parts
-            .iter()
-            .map(|((_, x, y), bounds)| [bounds[0] + x, bounds[1] + y, bounds[2] + x, bounds[3] + y]);
-        let around = places.reduce(|one, other| {
-            [
-                one[0].min(other[0]),
-                one[1].min(other[1]),
-                one[2].max(other[2]),
-                one[3].max(other[3]),
-            ]
-        });
-        for side in around.expect("there are parts") {
+        for side in bounds {
             bytes.i16(side);
         }
         let flags = CompositeGlyphFlags::ARG_1_AND_2_ARE_WORDS | CompositeGlyphFlags::ARGS_ARE_XY_VALUES;
-        for (index, ((glyph, x, y), _)) in parts.iter().enumerate() {
-            let is_last = index + 1 == parts.len();
-            let more = if is_last {
-                CompositeGlyphFlags::empty()
-            } else {
-                CompositeGlyphFlags::MORE_COMPONENTS
-            };
-            bytes.u16((flags | more).bits()).u16(*glyph).i16(*x).i16(*y);
-        }
+        bytes.u16(flags.bits()).u16(glyph).i16(0).i16(0);
         bytes
     }
 }
@@ -393,57 +419,50 @@ pub fn build(machine: &Machine) -> Built {
     let machine_glyphs = glyphs.len();
     let source = FontRef::new(SOURCE).expect("the source is a font");
     let charmap = source.cmap().expect("the source has characters");
-    let id_of = |character: char| charmap.map_codepoint(character).unwrap_or(GlyphId::new(0)).to_u32();
+    let id_of = |character: char| charmap.map_codepoint(character).unwrap_or(GlyphId::new(0));
     let mut outlines = Outlines {
         source: source.clone(),
         data: vec![Vec::new(); machine_glyphs],
-        taken: BTreeMap::new(),
     };
 
-    // plain characters have the outlines, and the rest are made of those
+    // plain characters have the outlines, and the rest use those
     let plain = text.family(Role::Plain);
-    outlines.data[0] = outlines.copy(0);
+    outlines.data[0] = outline(&outlines.contours(GlyphId::new(0)));
     for (character, glyph) in text.list().iter().zip(plain.iter()) {
-        outlines.data[usize::from(glyph)] = outlines.copy(id_of(*character));
+        outlines.data[usize::from(glyph)] = outline(&outlines.contours(id_of(*character)));
     }
     let mut coloured = BTreeMap::new();
-    let mut draw = |glyph: Glyph, parts: &[(Glyph, i16, i16)], colour: u16| {
-        outlines.data[usize::from(glyph)] = outlines.row(parts);
-        if colour == TEXT_COLOUR || outlines.data[usize::from(glyph)].is_empty() {
-            return;
+    let mut draw = |glyph: Glyph, shape: Glyph, colour: u16| {
+        outlines.data[usize::from(glyph)] = outlines.same(shape);
+        if colour != TEXT_COLOUR && !outlines.data[usize::from(glyph)].is_empty() {
+            coloured.insert(glyph, (shape, colour));
         }
-
-        let shape = if let [(plain, 0, 0)] = parts {
-            *plain
-        } else {
-            outlines.data.push(outlines.data[usize::from(glyph)].clone());
-            (outlines.data.len() - 1) as Glyph
-        };
-        coloured.insert(glyph, (shape, colour));
     };
     for role in Role::ALL.into_iter().filter(|&role| role != Role::Plain) {
         for (from, to) in plain.iter().zip(text.family(role).iter()) {
-            draw(to, &[(from, 0, 0)], colour(role));
+            draw(to, from, colour(role));
         }
     }
     for (glyph, character, role) in text.lookalikes() {
-        draw(glyph, &[(text.glyph(Role::Plain, character), 0, 0)], colour(role));
+        draw(glyph, text.glyph(Role::Plain, character), colour(role));
     }
     for (from, to) in plain.iter().zip(output.characters.iter()) {
-        draw(to, &[(from, 0, 0)], TEXT_COLOUR);
+        draw(to, from, TEXT_COLOUR);
     }
-    let row = |message: &str, y: i16| -> Vec<(Glyph, i16, i16)> {
-        let letters = message.chars().enumerate();
-        let place = |index: usize| i16::try_from(index * ADVANCE as usize).expect("messages are up to 54 characters");
-        letters
-            .map(|(index, letter)| (text.glyph(Role::Plain, letter), place(index), y))
-            .collect()
-    };
-    for ((_, message), glyph) in Panic::ALL.iter().zip(output.messages.iter()) {
-        draw(glyph, &row(message, 0), RED);
+    for (from, to) in plain.iter().zip(output.letters.iter()) {
+        draw(to, from, RED);
     }
-    // this has to show when there is nothing left to put it in its place with
-    draw(lexer.out_of_fuel, &row(OUT_OF_FUEL, -LINE_HEIGHT), RED);
+
+    // this has to show when there is nothing left to put it in its place with, so it is one glyph that is there already
+    let letters = OUT_OF_FUEL.chars().enumerate().flat_map(|(index, letter)| {
+        let x = i16::try_from(index * ADVANCE as usize).expect("the message is short");
+        moved(outlines.contours(id_of(letter)), x, -LINE_HEIGHT)
+    });
+    let message = outline(&with_middles(letters.collect()));
+    let shape = Glyph::try_from(outlines.data.len()).expect("there is room for one more");
+    outlines.data.push(message);
+    outlines.data[usize::from(lexer.out_of_fuel)] = outlines.same(shape);
+    coloured.insert(lexer.out_of_fuel, (shape, RED));
 
     let count = outlines.data.len();
     let mut glyf = Vec::new();

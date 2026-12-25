@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use shaper::{Budget, Font};
 
-use crate::cells::Panic;
 use crate::font;
 use crate::machine::Machine;
 use crate::output::LINE_HEIGHT;
@@ -32,17 +31,17 @@ impl Runner {
             .characters
             .iter()
             .zip(machine.text.list().iter().map(char::to_string));
-        let messages = output
-            .messages
+        let letters = output
+            .letters
             .iter()
-            .zip(Panic::ALL.iter().map(|(_, message)| (*message).to_owned()));
+            .zip(machine.text.list().iter().map(char::to_string));
         let id = |glyph: Glyph| u32::from(glyph);
 
         Self {
             font: Font::new(&built.ttf),
             lookup_names: built.lookup_names,
             shown: characters
-                .chain(messages)
+                .chain(letters)
                 .map(|(glyph, text)| (id(glyph), text))
                 .collect(),
             out_of_fuel: id(machine.lexer.out_of_fuel),

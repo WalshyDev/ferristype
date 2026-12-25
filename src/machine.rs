@@ -165,8 +165,8 @@ mod tests {
                     lines.push(String::new());
                 } else if let Some(at) = output.characters.iter().position(|other| other == glyph) {
                     last.expect("a line").push(text.list()[at]);
-                } else if let Some(at) = output.messages.iter().position(|other| other == glyph) {
-                    last.expect("a line").push_str(Panic::ALL[at].1);
+                } else if let Some(at) = output.letters.iter().position(|other| other == glyph) {
+                    last.expect("a line").push(text.list()[at]);
                 } else {
                     let is_step = set![output.drops, output.lefts].contains(glyph);
                     assert!(
