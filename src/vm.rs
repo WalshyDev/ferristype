@@ -49,6 +49,49 @@ const FRAME_OBJECTS: usize = 8;
 /// How many names can be on both sides of an instruction that does something with two.
 pub const PAIRED: usize = 8;
 
+/// What goes in the output around a value, until it is known how long that is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    // these make something wider, and come before it
+    PadLeft(usize),
+    PadZeros(usize),
+    /// Only for numbers.
+    PadNumber(usize),
+    // these come after it
+    PadRight(usize),
+    /// Only for what is not a number.
+    PadText(usize),
+    QuoteBefore,
+    QuoteAfter,
+    Separator,
+    /// The ends of an array, or of a tuple.
+    Open(bool),
+    Close(bool),
+}
+
+/// The most that something can be made wider to.
+pub const WIDEST_PAD: usize = 20;
+const MARKS: usize = 5 * WIDEST_PAD + 7;
+
+impl Mark {
+    pub fn index(self) -> usize {
+        let pad = |kind: usize, width: usize| kind * WIDEST_PAD + width - 1;
+        let others = 5 * WIDEST_PAD;
+        match self {
+            Mark::PadLeft(width) => pad(0, width),
+            Mark::PadZeros(width) => pad(1, width),
+            Mark::PadNumber(width) => pad(2, width),
+            Mark::PadRight(width) => pad(3, width),
+            Mark::PadText(width) => pad(4, width),
+            Mark::QuoteBefore => others,
+            Mark::QuoteAfter => others + 1,
+            Mark::Separator => others + 2,
+            Mark::Open(is_tuple) => others + 3 + usize::from(is_tuple),
+            Mark::Close(is_tuple) => others + 5 + usize::from(is_tuple),
+        }
+    }
+}
+
 /// Where an instruction can find or leave a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tag {
@@ -62,11 +105,11 @@ pub enum Tag {
 }
 
 /// How many operators can wait for their right side at each depth of parentheses.
-pub const PENDING_PER_DEPTH: usize = 4;
+pub const PENDING_PER_DEPTH: usize = 5;
 pub const PENDING: usize = (PARENS + 1) * PENDING_PER_DEPTH;
 const TAGS: usize = NAMES + BLOCKS + PENDING + 1;
 /// Where the first part of a tuple waits.
-pub const FIRST_PART: usize = 2 * PENDING_PER_DEPTH - 1;
+pub const FIRST_PART: usize = PENDING_PER_DEPTH + 3;
 
 impl Tag {
     fn index(self) -> usize {
@@ -147,6 +190,8 @@ pub enum Code {
     Aside,
     /// Makes an empty array.
     NewArray(usize),
+    /// The same, for a tuple.
+    NewTuple(usize),
     /// Adds the accumulator to the end of an array.
     Push(usize),
     /// Repeats the only item of an array until there are as many as the accumulator says.
@@ -162,6 +207,8 @@ pub enum Code {
     HasItem(usize),
     PrintString(usize),
     PrintStringLine(usize),
+    /// Leaves a [`Mark`] in the output.
+    PrintMark(usize),
     PrintName(usize),
     PrintNameLine(usize),
     Print,
@@ -264,6 +311,7 @@ impl Code {
         all.extend((0..NAMES).map(Code::Parameter));
         let on_arrays = [
             Code::NewArray,
+            Code::NewTuple,
             Code::Push,
             Code::Fill,
             Code::Index,
@@ -300,6 +348,7 @@ impl Code {
         all.extend(depths().map(|depth| Code::ExitIfEmpty(depth, true)));
         all.extend((0..STRINGS).map(Code::PrintString));
         all.extend((0..STRINGS).map(Code::PrintStringLine));
+        all.extend((0..MARKS).map(Code::PrintMark));
         all.extend((0..NAMES).map(Code::PrintName));
         all.extend((0..NAMES).map(Code::PrintNameLine));
 
@@ -334,6 +383,7 @@ pub struct Vm {
     /// Comes before what was printed on a line.
     pub line: Glyph,
     pub minus: Glyph,
+    pub marks: Family,
     pub halted: Glyph,
     /// One sweep. Runs instructions until one goes back to something further left than the loop it is in.
     pub run: Lookup,
@@ -381,6 +431,7 @@ struct Builder<'a> {
     argument: Glyph,
     begun: Family,
     lines: Family,
+    marks: Family,
     cursor: Glyph,
     line: Glyph,
     minus: Glyph,
@@ -573,6 +624,7 @@ impl Vm {
             cursor: glyphs.mark("cursor"),
             line: glyphs.mark("line"),
             minus: glyphs.mark("minus"),
+            marks: glyphs.marks("mark", MARKS),
             halted: glyphs.mark("halted"),
             entry: glyphs.mark("entry"),
             seeking,
@@ -614,6 +666,7 @@ impl Vm {
             cursor: builder.cursor,
             line: builder.line,
             minus: builder.minus,
+            marks: builder.marks,
             halted: builder.halted,
             run: near,
             run_far: far,
@@ -641,7 +694,13 @@ impl Vm {
 
     /// Glyphs that `Cells::add` has to work on.
     pub fn addable(&self) -> Set {
-        set![self.code, self.arrays.items, self.arrays.lengths, self.arrays.aside]
+        set![
+            self.code,
+            self.marks,
+            self.arrays.items,
+            self.arrays.lengths,
+            self.arrays.aside
+        ]
     }
 
     /// Takes a program that is over away. The instructions are before the mark for that, so they find out from the right.
@@ -741,7 +800,11 @@ impl Builder<'_> {
                 |code| {
                     matches!(
                         code,
-                        Code::Parameter(_) | Code::PrintString(_) | Code::PrintStringLine(_) | Code::NewLine
+                        Code::Parameter(_)
+                            | Code::PrintString(_)
+                            | Code::PrintStringLine(_)
+                            | Code::PrintMark(_)
+                            | Code::NewLine
                     )
                 },
                 vec![self.others()],
@@ -1038,11 +1101,19 @@ impl Builder<'_> {
             var.groups[1].at(483),
             var.groups[0].at(647),
         ];
+        let minus_one = var.top.at(TOP_ZERO - 1);
+        let to_small = self.change_to("up to zero", minus_one, var.small.at(0));
+        let delete = self.cells.delete;
         self.gsub.rules(
             "increment",
             None,
             vec![
                 rule![tag, below(var.small)].run(1, up),
+                rule![tag, minus_one, full[2], full[1], full[0]]
+                    .run(4, delete)
+                    .run(3, delete)
+                    .run(2, delete)
+                    .run(1, to_small),
                 rule![tag, var.small.at(999)].run(1, widen),
                 rule![tag, most[0], most[1], most[2], most[3]].run_all(0, panics.then_some(overflow)),
                 rule![tag, top, upper, middle, below(var.groups[0])].run(4, up),
@@ -1286,6 +1357,11 @@ impl Builder<'_> {
             let hot = self.hot(Code::PrintStringLine(string));
             rules.push(rule![hot, lines.at(MAX_LINES - 2), cursor].run(2, insert).run(0, raise));
             rules.push(rule![hot, lines, cursor].run(2, end_with).run(1, break_line));
+        }
+        let insert = self.insert_before("print mark", cursor, self.marks.at(0));
+        for mark in 0..MARKS {
+            let rule = rule![self.hot(Code::PrintMark(mark)), lines, cursor];
+            rules.push(rule.run(2, insert).run(2, self.cells.add[mark]));
         }
         rules.push(rule![self.hot(Code::NewLine), lines.at(MAX_LINES - 2)].run(0, raise));
         rules.push(

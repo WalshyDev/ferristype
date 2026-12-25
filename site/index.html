@@ -158,14 +158,14 @@
 <dt>Sorting 5 numbers</dt><dd><div class="bar ours" style="--ms: 0.40">0.40 ms</div><div class="bar" style="--ms: 0.69">0.69 ms</div></dd>
 <dt>Collatz from 27</dt><dd><div class="bar ours" style="--ms: 1.07">1.07 ms</div><div class="bar" style="--ms: 1.72">1.72 ms</div></dd>
 </dl>
-<p>Ferristype needs less fuel for all of them too, and is a smaller file: 398 KiB, where Moonotype is 499 KiB.</p>
+<p>Ferristype needs less fuel for all of them too, and is a smaller file: 437 KiB, where Moonotype is 499 KiB.</p>
 </section>
 
 <section>
 <h2>// what it knows</h2>
-<p>Integers, booleans and strings. <code>let</code>, <code>mut</code>, <code>if</code>, <code>while</code>, <code>loop</code>, <code>for</code>, <code>break</code> and <code>continue</code>. Functions. Tuples in <code>let</code>. Arrays and <code>Vec</code>, with <code>len</code>, <code>push</code> and <code>swap</code>. <code>println!</code> and <code>print!</code> with <code>{}</code> and <code>{name}</code>.</p>
+<p>Integers, booleans and strings. <code>let</code>, <code>mut</code>, <code>if</code>, <code>match</code>, <code>while</code>, <code>loop</code>, <code>for</code>, <code>break</code> and <code>continue</code>. Functions. Tuples in <code>let</code>. Arrays and <code>Vec</code>, with <code>len</code>, <code>push</code>, <code>swap</code>, <code>contains</code> and <code>sum</code>. <code>println!</code> and <code>print!</code> with <code>{}</code>, <code>{name}</code>, <code>{:?}</code> and widths such as <code>{:&gt;4}</code>.</p>
 <ul>
-<li>There is no <code>match</code>, and there are no structs, traits, closures or floats.</li>
+<li>There are no structs, traits, closures or floats.</li>
 <li>Every integer type behaves as <code>i32</code>. There is no type checker or borrow checker before a program runs.</li>
 <li>One program has room for 16 names and 24 pieces of text.</li>
 <li>A loop over an array sees changes made to that array on the way. In real Rust it goes over a copy.</li>

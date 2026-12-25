@@ -58,6 +58,8 @@ pub struct Text {
     pub hole_end: Glyph,
     /// Closes a hole with a name in it.
     pub named_hole_end: Glyph,
+    /// Closes a hole that says how wide it is.
+    pub wide_hole_end: Glyph,
     /// Closes a hole with something in it that is not supported.
     pub bad_hole_end: Glyph,
     pub new_line: Glyph,
@@ -92,6 +94,7 @@ impl Text {
             quote_close: glyphs.base("close quote"),
             hole_end: glyphs.base("hole end"),
             named_hole_end: glyphs.base("named hole end"),
+            wide_hole_end: glyphs.base("wide hole end"),
             bad_hole_end: glyphs.base("bad hole end"),
             new_line: glyphs.base("new line escape"),
             block_comment_end: glyphs.base("comment end"),
@@ -157,6 +160,7 @@ impl Text {
             (self.quote_close, '"', Role::Text),
             (self.hole_end, '}', Role::Escape),
             (self.named_hole_end, '}', Role::Escape),
+            (self.wide_hole_end, '}', Role::Escape),
             (self.bad_hole_end, '}', Role::Escape),
             (self.new_line, 'n', Role::Escape),
             (self.block_comment_end, '/', Role::BlockComment),

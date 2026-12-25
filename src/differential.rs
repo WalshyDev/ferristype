@@ -13,6 +13,7 @@ use crate::vm::PARENS;
 /// What comes between the outputs of two programs.
 const SEPARATOR: &str = "\u{1}";
 const NOT_SUPPORTED: &str = "error: not valid Rust, or not supported";
+const TOO_MANY_NAMES: &str = "error: there is only room for 16 names";
 const TOO_MANY_STRINGS: &str = "error: too many strings, or one is too long";
 /// Prints to a string, and catches panics, for each program.
 const HARNESS: &str = r#"
@@ -34,11 +35,16 @@ fn show(program: fn()) {
 }
 "#;
 
+/// How many blocks can be in each other.
+const DEPTH: u32 = 2;
+
 struct Writer {
     random: Random,
     /// Variables that can be used here, and whether they can change.
     names: Vec<(char, bool)>,
     next_name: u8,
+    /// Which ones have another variable with the same name around the current block. Only one level of that works.
+    shadows: Vec<char>,
     has_function: bool,
     has_array: bool,
     /// Conditions cannot have blocks in them.
@@ -80,7 +86,7 @@ impl Writer {
             };
         }
 
-        match self.random.below(16) {
+        match self.random.below(18) {
             0 => format!("-{}", self.name()),
             1 => format!("-({})", self.integer(depth - 1)),
             2 => format!("({} - {}).abs()", self.name(), self.integer(depth - 1)),
@@ -98,6 +104,11 @@ impl Writer {
                 .replacen("if", "(if", 1)
                     + ")"
             }
+            9 => format!("{}.pow({})", self.name(), self.random.below(4)),
+            10 => {
+                let method = self.pick(&["min", "max"]);
+                format!("{}.{method}({})", self.name(), self.integer(depth - 1))
+            }
             _ => {
                 let operator = self.pick(&["+", "+", "-", "-", "*", "/", "%"]);
                 format!("{} {operator} {}", self.integer(depth - 1), self.integer(depth - 1))
@@ -113,6 +124,12 @@ impl Writer {
                 1 => format!("({}) {operator} {}", self.truth(depth - 1), self.truth(depth - 1)),
                 _ => format!("{} {operator} {}", self.truth(depth - 1), self.truth(depth - 1)),
             };
+        }
+
+        if self.one_in(10) {
+            let texts = ["\"a\"", "\"b\"", "\"ab\""];
+            let operator = self.pick(&["==", "!="]);
+            return format!("{} {operator} {}", self.pick(&texts), self.pick(&texts));
         }
 
         // a number on the left could be negated or cast in ways that do not parse, so names go first
@@ -135,12 +152,41 @@ impl Writer {
         Some(free)
     }
 
+    /// Declares a name from outside of this block again.
+    fn shadow(&mut self) {
+        let name = if self.one_in(2) { 'p' } else { 'q' };
+        if self.shadows.contains(&name) {
+            return;
+        }
+
+        let value = self.integer(2);
+        self.add(&format!("let mut {name}: i32 = {value};"));
+        self.shadows.push(name);
+        self.names.retain(|(other, _)| *other != name);
+        self.names.push((name, true));
+    }
+
+    /// A `match` with three arms.
+    fn arms(&mut self, depth: u32, in_loop: bool) {
+        let name = self.name();
+        let first = self.random.below(3);
+        let pattern = self.pick(&["3 | 4", "3..=9", "-5..=-1", "7"]);
+        self.add(&format!("match {name} {{ {first} => {{"));
+        self.block(depth - 1, in_loop);
+        self.add(&format!("}} {pattern} => {{"));
+        self.block(depth - 1, in_loop);
+        self.add("} _ => {");
+        self.block(depth - 1, in_loop);
+        self.add("} }");
+    }
+
     fn block(&mut self, depth: u32, in_loop: bool) {
-        let outer = self.names.len();
+        let (names, shadows) = (self.names.clone(), self.shadows.clone());
         for _ in 0..=self.random.below(3) {
             self.statement(depth, in_loop);
         }
-        self.names.truncate(outer);
+        self.names = names;
+        self.shadows = shadows;
     }
 
     fn statement(&mut self, depth: u32, in_loop: bool) {
@@ -151,7 +197,7 @@ impl Writer {
             .map(|(name, _)| *name)
             .collect();
         let target = changing[self.random.below(changing.len() as u64) as usize];
-        match self.random.below(15) {
+        match self.random.below(19) {
             0 | 1 => {
                 let value = self.integer(2);
                 if let Some(name) = self.new_name() {
@@ -235,9 +281,28 @@ impl Writer {
                     self.add("}");
                 }
             }
+            13 | 14 if depth < DEPTH => self.shadow(),
+            15 if depth > 0 => self.arms(depth, in_loop),
+            16 if depth > 0 => {
+                if let Some(name) = self.new_name() {
+                    let (to, step) = (self.random.below(9), 1 + self.random.below(3));
+                    self.add(&format!("for {name} in (0i32..{to}).step_by({step}) {{"));
+                    self.names.push((name, false));
+                    self.block(depth - 1, true);
+                    self.names.pop();
+                    self.add("}");
+                }
+            }
             _ => {
                 let (first, second) = (self.name(), self.name());
-                let text = self.pick(&["{A} {}", "x{A}y {}!", "{A}{}", "{{{A}}} é \\\"{}\\\""]);
+                let text = self.pick(&[
+                    "{A} {}",
+                    "x{A}y {}!",
+                    "{A}{}",
+                    "{{{A}}} é \\\"{}\\\"",
+                    "{A:>7}|{:04}",
+                    "{A:<4}|{:?}",
+                ]);
                 let print = self.pick(&["println!", "println!", "print!"]);
                 self.add(&format!(
                     "{print}(\"{}\", {second});",
@@ -253,6 +318,7 @@ fn program(seed: u64) -> String {
         random: Random(seed),
         names: vec![('p', false), ('q', true)],
         next_name: 0,
+        shadows: Vec::new(),
         has_function: false,
         has_array: false,
         in_condition: false,
@@ -274,7 +340,7 @@ fn program(seed: u64) -> String {
         writer.has_array = true;
     }
     for _ in 0..3 + writer.random.below(4) {
-        writer.statement(2, false);
+        writer.statement(DEPTH, false);
     }
     writer.add("println!(\"{p} {q}\");");
     writer.program.trim().to_owned()
@@ -303,6 +369,10 @@ fn shorten(output: &str) -> String {
     let output = output.replace(
         "attempt to calculate the remainder with overflow",
         "attempt to divide with overflow",
+    );
+    let output = output.replace(
+        "attempt to exponentiate with overflow",
+        "attempt to multiply with overflow",
     );
     match output.find("panicked: index out of bounds") {
         Some(at) => output[..at].to_owned() + "panicked: index out of bounds",
@@ -367,10 +437,20 @@ fn programs_do_what_rust_does() {
             continue;
         }
 
-        if got == TOO_MANY_STRINGS {
-            // each has up to three pieces, and there is room for 24
+        if got == TOO_MANY_NAMES {
+            // one that is declared again in a block needs room for another one
             assert!(
-                program.matches("print").count() > 8,
+                program.contains("{ let mut") || program.contains("; let mut"),
+                "{program}"
+            );
+            refused += 1;
+            continue;
+        }
+
+        if got == TOO_MANY_STRINGS {
+            // each has up to three pieces and two quotes, and there is room for 24
+            assert!(
+                program.matches('"').count() > 16,
                 "{program} does not have too many strings"
             );
             refused += 1;

@@ -12,16 +12,22 @@ use crate::glyphs::{Family, Glyphs};
 use crate::lexer::{Lexer, Token};
 use crate::otl::{Gsub, Lookup, Rule};
 use crate::set::{Glyph, Set};
-use crate::vm::{BLOCKS, Code, FIRST_PART, NAMES, PAIRED, PARENS, PENDING, PENDING_PER_DEPTH, Tag, Vm};
+use crate::vm::{
+    BLOCKS, Code, FIRST_PART, Mark, NAMES, PAIRED, PARENS, PENDING, PENDING_PER_DEPTH, Tag, Vm, WIDEST_PAD,
+};
 use crate::{rule, set};
 
 /// How many arguments a format string can take.
 const FORMAT_ARGUMENTS: usize = 6;
 const DEPTHS: usize = PARENS + 1;
 const LEVELS: usize = BLOCKS + 1;
+/// Methods that go through an array, or do something many times, count with the variable of the deepest `for`.
+const HIDDEN: usize = BLOCKS - 1;
+/// Which of the values that can be pending is what comes before the dot of a method.
+const METHOD: usize = PENDING_PER_DEPTH - 1;
 
 /// Binary operators, in the order of their glyphs.
-const BINARY: [(Token, Level); 13] = [
+const BINARY: [(Token, Level); 16] = [
     (Token::Add, Level::Sum),
     (Token::Sub, Level::Sum),
     (Token::Mul, Level::Product),
@@ -35,6 +41,9 @@ const BINARY: [(Token, Level); 13] = [
     (Token::Ge, Level::Comparison),
     (Token::And, Level::And),
     (Token::Or, Level::Or),
+    (Token::Min, Level::Method),
+    (Token::Max, Level::Method),
+    (Token::Power, Level::Method),
 ];
 const COMPOUND: [Token; 5] = [
     Token::AddAssign,
@@ -47,6 +56,8 @@ const COMPOUND: [Token; 5] = [
 /// How tightly operators hold on to their sides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Level {
+    /// `.min(x)` and the like.
+    Method,
     Product,
     Sum,
     Comparison,
@@ -66,9 +77,10 @@ enum Block {
     Function,
     Main,
     Bare,
+    Match,
 }
 
-const KINDS: [Block; 8] = [
+const KINDS: [Block; 9] = [
     Block::If,
     Block::Else,
     Block::While,
@@ -77,6 +89,7 @@ const KINDS: [Block; 8] = [
     Block::Function,
     Block::Main,
     Block::Bare,
+    Block::Match,
 ];
 
 /// What happens at the end of a statement: storing to a name, returning, leaving a loop, storing to an array, or taking
@@ -87,6 +100,8 @@ const PUTS: usize = BREAKS + BLOCKS;
 const PARTS: usize = PUTS + NAMES;
 /// How many values a tuple can have.
 const TUPLE: usize = 4;
+/// How many it can have when it stays together, under one name.
+const TUPLE_FIELDS: usize = 8;
 const ENDINGS: usize = PARTS + TUPLE;
 
 /// Where the values of a tuple wait. No operator uses these.
@@ -126,6 +141,12 @@ struct Placed {
     repeat: Family,
     ending: Family,
     compound: Family,
+    // the arms of a `match`, until they know how deep they are
+    /// The value that patterns are compared to.
+    subject: Glyph,
+    /// For a pattern, and for the last arm, which takes anything.
+    open_arm: [Glyph; 2],
+    close_arm: Glyph,
     parameter: Glyph,
     open_bracket: Family,
     close_bracket: Family,
@@ -138,6 +159,11 @@ struct Placed {
     array_separator: Family,
     array_fill: Family,
     tuple_open: Glyph,
+    /// The start of a tuple that gets a name.
+    named_tuple: Glyph,
+    /// Prints all of it, by its name.
+    print_array: Family,
+    print_tuple: Family,
     tuple_comma: Family,
     tuple_close: Family,
     /// The parts of a `for` over an array that depend on its depth.
@@ -145,10 +171,20 @@ struct Placed {
     array_check: Family,
     loop_name: Family,
     loop_end_name: Family,
+    /// The instructions in [`WAITING`].
+    waiting: Family,
     /// Names where they are declared: once and for all, with `mut`, or without a value.
     fixed: Family,
     mutable: Family,
     late: Family,
+    /// Before those names, by how they are declared, and then by their level too.
+    undeclared: Family,
+    declared: Family,
+    /// Names where they are declared, by their level, and ones that another one had already further out.
+    plain: Family,
+    shadow: Family,
+    scope_start: Family,
+    scope_end: Family,
     /// Something that is not right. The program does not start if there is one.
     wrong: Glyph,
     /// A second assignment to a name without `mut`.
@@ -158,6 +194,104 @@ struct Placed {
 pub struct Compiler {
     placed: Placed,
     pub addable: Set,
+}
+
+/// How far a loop goes each turn.
+#[derive(Clone, Copy)]
+enum Step {
+    One,
+    Number(Glyph),
+    Name(usize),
+}
+
+/// Instructions of loops with steps that do not have their name or their depth yet.
+const WAITING: [Code; 10] = [
+    Code::Distance(0),
+    Code::Op(Op::Add, Tag::Name(0)),
+    Code::Load(Tag::Name(0)),
+    Code::Store(Tag::Name(0)),
+    Code::Load(Tag::Limit(0)),
+    Code::Store(Tag::Limit(0)),
+    Code::ExitIfEmpty(0, false),
+    Code::ExitIfEmpty(0, true),
+    Code::LoopStart(0),
+    Code::ExitIfZero(0),
+];
+
+fn has_name(code: Code) -> bool {
+    WAITING[..4].contains(&code)
+}
+
+/// Those instructions, in order. Between the parts, the turns are counted, and the step is added or taken off.
+fn steps_layout(is_reverse: bool) -> [Vec<Code>; 4] {
+    let (name, left) = (Tag::Name(0), Tag::Limit(0));
+    let mut first = vec![Code::Distance(0), Code::ExitIfEmpty(0, false)];
+    if is_reverse {
+        // the last one is where this starts
+        first.extend([
+            Code::Store(left),
+            Code::Op(Op::Add, name),
+            Code::Store(name),
+            Code::Load(left),
+        ]);
+    }
+
+    [
+        first,
+        vec![Code::Store(left), Code::Load(name)],
+        vec![
+            Code::Store(name),
+            Code::LoopStart(0),
+            Code::Load(left),
+            Code::ExitIfZero(0),
+            Code::Load(name),
+        ],
+        vec![Code::Store(name)],
+    ]
+}
+
+/// How a name can be declared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Declaration {
+    Fixed,
+    Mutable,
+    /// Without a value.
+    Late,
+    Loop,
+    Parameter,
+}
+
+/// The ways to say how wide a hole is, and what each one becomes.
+const PADS: [Pad; 5] = [
+    (Token::PadLeft, Mark::PadLeft),
+    (Token::PadZeros, Mark::PadZeros),
+    (Token::PadNumber, Mark::PadNumber),
+    (Token::PadRight, Mark::PadRight),
+    (Token::PadText, Mark::PadText),
+];
+type Pad = (Token, fn(usize) -> Mark);
+
+const DECLARATIONS: [Declaration; 5] = [
+    Declaration::Fixed,
+    Declaration::Mutable,
+    Declaration::Late,
+    Declaration::Loop,
+    Declaration::Parameter,
+];
+
+fn declared(kind: Declaration, level: usize) -> usize {
+    kind as usize * LEVELS + level
+}
+
+/// How many levels have a check of their own for names that are declared again further in.
+const EXACT_LEVELS: usize = 4;
+
+/// How many uses of a name in an inner block one rule can find.
+const RENAMED_AT_ONCE: usize = 8;
+
+/// The number that a name has where it is declared again in an inner block.
+fn other_name(name: usize) -> usize {
+    NAMES - 1 - name
 }
 
 struct Builder<'a> {
@@ -205,6 +339,9 @@ impl Compiler {
             repeat: glyphs.marks("while, loop", LEVELS * 2),
             ending: glyphs.marks("ending", LEVELS * ENDINGS),
             compound: glyphs.marks("compound operator", COMPOUND.len()),
+            subject: glyphs.mark("subject"),
+            open_arm: ["arm {", "last arm {"].map(|name| glyphs.mark(name)),
+            close_arm: glyphs.mark("arm }"),
             parameter: glyphs.mark("parameter"),
             open_bracket: glyphs.marks("[", PARENS),
             close_bracket: glyphs.marks("]", PARENS),
@@ -215,24 +352,50 @@ impl Compiler {
             array_separator: glyphs.marks("array separator", NAMES),
             array_fill: glyphs.marks("array fill", NAMES),
             tuple_open: glyphs.mark("tuple ("),
+            named_tuple: glyphs.mark("named tuple ("),
+            print_array: glyphs.marks("print array", NAMES),
+            print_tuple: glyphs.marks("print tuple", NAMES),
             tuple_comma: glyphs.marks("tuple comma", TUPLE),
             tuple_close: glyphs.marks("tuple )", TUPLE),
             array_loop: glyphs.marks("array loop", BLOCKS),
             array_check: glyphs.marks("array check", BLOCKS),
             loop_name: glyphs.marks("loop name", NAMES),
             loop_end_name: glyphs.marks("loop end name", NAMES),
+            waiting: glyphs.marks("waiting", WAITING.len()),
             fixed: glyphs.marks("fixed name", NAMES),
             mutable: glyphs.marks("mutable name", NAMES),
             late: glyphs.marks("late name", NAMES),
+            undeclared: glyphs.marks("declaration", DECLARATIONS.len()),
+            declared: glyphs.marks("declaration on level", DECLARATIONS.len() * LEVELS),
+            plain: glyphs.marks("declared name", NAMES * LEVELS),
+            shadow: glyphs.marks("shadow", NAMES * LEVELS),
+            scope_start: glyphs.marks("start of shadow", NAMES * LEVELS),
+            scope_end: glyphs.marks("end of shadow", NAMES),
             wrong: glyphs.mark("wrong"),
             immutable: glyphs.mark("immutable"),
         };
-        let addable = set![placed.ending, placed.loop_end_name, placed.array_check];
+        let arrays = set![
+            placed.array_open,
+            placed.array_comma,
+            placed.array_close,
+            placed.array_separator,
+            placed.array_fill
+        ];
+        let addable = set![
+            placed.ending,
+            placed.loop_end_name,
+            placed.array_check,
+            placed.plain,
+            placed.scope_start,
+            placed.scope_end,
+            arrays
+        ];
         let first = placed.minus;
         let tokens = set![
             lexer.all_tokens(),
             lexer.names,
             lexer.piece_tokens,
+            lexer.same_tokens,
             lexer.end,
             cells.var.all(),
             vm.code
@@ -247,13 +410,20 @@ impl Compiler {
             placed,
             visible,
         };
+        builder.widths();
         builder.methods();
         builder.declarations();
         builder.operands();
+        builder.commas_between_arms();
         builder.grammar();
         builder.separators();
         builder.parentheses();
+        builder.arms();
         builder.levels();
+        builder.shadows();
+        builder.mutability();
+        builder.tuples_as_arrays();
+        builder.loops_over_literals();
         builder.arrays();
         builder.tuples();
         builder.prints();
@@ -269,6 +439,7 @@ impl Compiler {
         builder.calls();
         builder.format();
         builder.endings();
+        builder.steps();
         builder.for_loops();
         builder.instructions();
         builder.finish();
@@ -344,19 +515,69 @@ impl Builder<'_> {
 
     // ---- finding out where things are -------------------------------------------------------------------------------
 
+    /// How a hole wants its value goes in the output, before and after it.
+    fn widths(&mut self) {
+        let delete = self.cells.delete;
+        let small = self.cells.var.small;
+        let mark = |mark: Mark| self.vm.glyph(Code::PrintMark(mark.index()));
+        let mut rules = Vec::new();
+        for (token, kind) in PADS {
+            let to_mark = (1..=WIDEST_PAD).map(|width| (small.at(width), [mark(kind(width))]));
+            let to_mark = self.gsub.replace("width", to_mark.collect::<Vec<_>>());
+            let rule = rule![self.token(token), small.range(1..WIDEST_PAD + 1)];
+            rules.push(rule.run(1, to_mark).run(0, delete));
+        }
+        let quotes = [
+            (Token::QuoteBefore, Mark::QuoteBefore),
+            (Token::QuoteAfter, Mark::QuoteAfter),
+        ];
+        let quotes = quotes.map(|(token, kind)| (self.lexer.token(token), [mark(kind)]));
+        let to_quotes = self.gsub.replace("quotes", quotes);
+        rules.push(rule![Set::from_iter(quotes.map(|(token, _)| token))].run(0, to_quotes));
+        self.pass("widths", None, rules);
+    }
+
     /// Takes away the punctuation of methods.
     fn methods(&mut self) {
         let delete = self.cells.delete;
         let [dot, open, close] = [Token::Dot, Token::OpenParen, Token::CloseParen].map(|token| self.token(token));
-        let without = self.lexer.any(&[Token::Length, Token::Absolute]);
-        let with = self.lexer.any(&[Token::Push, Token::Swap]);
+        let without = self.lexer.any(&[
+            Token::Length,
+            Token::Absolute,
+            Token::IsEmpty,
+            Token::Sum,
+            Token::Reverse,
+            Token::Enumerate,
+        ]);
+        let with = self.lexer.any(&[
+            Token::Push,
+            Token::Swap,
+            Token::Contains,
+            Token::Min,
+            Token::Max,
+            Token::Power,
+        ]);
+        let step = set![self.cells.var.small, self.lexer.names];
         let nothing = rule![dot, self.token(Token::Iterate), open, close];
+        let (open_bracket, close_bracket) = (
+            self.lexer.token(Token::OpenBracket),
+            self.lexer.token(Token::CloseBracket),
+        );
+        let to_open = self.to("start of field", dot.clone(), open_bracket);
+        let field = self.cells.var.small;
+        let fields = field.iter().map(|field| (field, [field, close_bracket]));
+        let to_close = self.gsub.replace("end of field", fields.collect::<Vec<_>>());
         let rules = vec![
+            rule![dot, field].run(1, to_close).run(0, to_open),
             rule![dot, without, open, close]
                 .run(3, delete)
                 .run(2, delete)
                 .run(0, delete),
             rule![dot, with].run(0, delete),
+            rule![dot, self.token(Token::StepBy), open, step, close]
+                .run(4, delete)
+                .run(2, delete)
+                .run(0, delete),
             (0..4).rev().fold(nothing, |rule, position| rule.run(position, delete)),
         ];
         self.pass("methods", None, rules);
@@ -369,21 +590,177 @@ impl Builder<'_> {
         let change = self.to("separator", semicolon.clone(), self.placed.separator);
         let rules = vec![rule![semicolon].back([open.clone()]).run(0, change)];
         self.pass("separators", Some(set![open, close, semicolon]), rules);
-        let trailing =
-            rule![self.token(Token::Comma), set![close, self.token(Token::CloseParen)]].run(0, self.cells.delete);
+        let trailing = rule![
+            self.token(Token::Comma),
+            set![close, self.lexer.any(&[Token::CloseParen, Token::CloseBrace])]
+        ]
+        .run(0, self.cells.delete);
         self.pass("commas at the end", None, vec![trailing]);
 
         let names = self.lexer.names;
         let length = i32::from(self.code(Code::Length(0))) - i32::from(names.at(0));
         let length = self.gsub.shift("length of", vec![(names.into(), length)]);
-        let rule = rule![names, self.token(Token::Length)]
-            .run(1, self.cells.delete)
-            .run(0, length);
-        self.pass("lengths", None, vec![rule]);
+        let is_empty = self.lexer.token(Token::IsEmpty);
+        let compare = [self.code(Code::OpNumber(Op::Eq)), self.cells.var.small.at(0)];
+        let compare = self.gsub.replace("is empty", [(is_empty, compare)]);
+        let sum = names.iter().enumerate().map(|(name, glyph)| (glyph, self.sum(name)));
+        let sum = self.gsub.replace("sum", sum.collect::<Vec<_>>());
+        let rules = vec![
+            rule![names, self.token(Token::Length)]
+                .run(1, self.cells.delete)
+                .run(0, length),
+            rule![names, is_empty].run(1, compare).run(0, length),
+            rule![names, self.token(Token::Sum)]
+                .run(1, self.cells.delete)
+                .run(0, sum),
+        ];
+        self.pass("lengths", None, rules);
         self.change(
             "absolute",
             vec![(self.lexer.token(Token::Absolute), vec![self.code(Code::Absolute)])],
         );
+    }
+
+    /// `let t = (a, b)` is the same as an array, because `t.1` already became `t[1]`.
+    fn tuples_as_arrays(&mut self) {
+        let placed = self.placed;
+        let (open, close, comma) = (placed.open.at(0), placed.close.at(0), placed.comma.at(1));
+        let to_open = self.to("start of tuple with a name", open, placed.named_tuple);
+        let to_close = self.to("end of tuple with a name", close, placed.close_bracket.at(0));
+        let rules = (1..=TUPLE_FIELDS - 1)
+            .map(|commas| {
+                let commas = std::iter::repeat_n(Set::from(comma), commas);
+                let row: Vec<Set> = std::iter::once(open.into())
+                    .chain(commas)
+                    .chain([close.into()])
+                    .collect();
+                let last = row.len() - 1;
+                Rule::new(row).run(last, to_close).run(0, to_open)
+            })
+            .collect();
+        let find = self
+            .gsub
+            .rules("tuple with a name", Some(set![open, close, comma]), rules);
+        let rule = rule![self.lexer.names, placed.assign, open].run(2, find);
+        self.pass("tuples as arrays", None, vec![rule]);
+    }
+
+    /// Goes through an array and does something with the index of each item, unless `is_last` says to stop.
+    fn each_item(&self, name: usize, then: &[Code]) -> Vec<Glyph> {
+        let index = Tag::Limit(HIDDEN);
+        let zero = self.cells.var.small.at(0);
+        let start = [
+            Code::Store(index),
+            Code::LoopStart(HIDDEN),
+            Code::Load(index),
+            Code::HasItem(name),
+            Code::ExitIfFalse(HIDDEN),
+            Code::Load(index),
+            Code::Index(name),
+        ];
+        let end = [Code::NextItem(HIDDEN), Code::Back(HIDDEN, false)];
+        let codes = start.iter().chain(then).chain(&end).map(|&code| self.code(code));
+
+        [self.code(Code::LoadNumber), zero].into_iter().chain(codes).collect()
+    }
+
+    fn sum(&self, name: usize) -> Vec<Glyph> {
+        let zero = self.cells.var.small.at(0);
+        let store = self.code(Code::Store(Tag::Right));
+        let add = [Code::Op(Op::Add, Tag::Right), Code::Store(Tag::Right)];
+        [
+            vec![self.code(Code::LoadNumber), zero, store],
+            self.each_item(name, &add),
+            vec![self.code(Code::Load(Tag::Right))],
+        ]
+        .concat()
+    }
+
+    /// Whether the accumulator is in an array. The loop stops at the first item that is the same.
+    fn contains(&self, name: usize) -> Vec<Glyph> {
+        let find = [Code::Op(Op::Ne, Tag::Right), Code::ExitIfFalse(HIDDEN)];
+        let is_found = [Code::Load(Tag::Limit(HIDDEN)), Code::HasItem(name)];
+        [
+            vec![self.code(Code::Store(Tag::Right))],
+            self.each_item(name, &find),
+            is_found.map(|code| self.code(code)).into(),
+        ]
+        .concat()
+    }
+
+    /// What a method with an argument does once that is there. What comes before the dot is pending.
+    fn method(&self, token: Token, slot: usize) -> Vec<Glyph> {
+        let left = Tag::Pending(slot);
+        let count = Tag::Limit(HIDDEN);
+        let one = self.cells.var.small.at(1);
+        let glyphs = |codes: &[Code]| codes.iter().map(|&code| self.code(code)).collect::<Vec<_>>();
+        if token == Token::Power {
+            let head = [
+                Code::LoopStart(HIDDEN),
+                Code::Load(count),
+                Code::ExitIfZero(HIDDEN),
+                Code::OpNumber(Op::Sub),
+            ];
+            let body = [
+                Code::Store(count),
+                Code::Load(Tag::Right),
+                Code::OpPending(Op::Mul, slot),
+                Code::Store(Tag::Right),
+                Code::Back(HIDDEN, false),
+                Code::Load(Tag::Right),
+            ];
+            return [
+                glyphs(&[Code::Store(count), Code::LoadNumber]),
+                vec![one, self.code(Code::Store(Tag::Right))],
+                glyphs(&head),
+                vec![one],
+                glyphs(&body),
+            ]
+            .concat();
+        }
+
+        let is_left = if token == Token::Min { Op::Lt } else { Op::Gt };
+        glyphs(&[
+            Code::Store(Tag::Right),
+            Code::Load(left),
+            Code::Op(is_left, Tag::Right),
+            Code::Or(slot),
+            Code::Load(Tag::Right),
+            Code::Store(left),
+            Code::Decided(slot),
+            Code::Load(left),
+        ])
+    }
+
+    /// `for x in [a, b]` first makes an array with the name `x`, which does not get in the way of the variable.
+    fn loops_over_literals(&mut self) {
+        let placed = self.placed;
+        let names = self.lexer.names;
+        let delete = self.cells.delete;
+        let (open, close) = (placed.open_bracket.at(0), placed.close_bracket.at(0));
+        let [for_token, in_token] = [Token::For, Token::In].map(|token| self.lexer.token(token));
+        let begin = self.to("start of array", open, placed.array_open.at(0));
+        let to_make = self.to("make array to go through", for_token, self.code(Code::NewArray(0)));
+        let vector = self.token(Token::Vector);
+
+        let mut rules = Vec::new();
+        for (index, name) in names.iter().enumerate() {
+            let by_name = self.cells.add[index];
+            let header = [(close, [close, for_token, name, in_token, name])];
+            let header = self.gsub.replace("go through array", header);
+            let find = vec![rule![name, close].run(1, header)];
+            let find = self.gsub.rules("end of array", Some(close.into()), find);
+            for has_vector in [false, true] {
+                let row = [Set::from(for_token), name.into(), in_token.into()].into_iter();
+                let row = row.chain(has_vector.then(|| vector.clone())).chain([open.into()]);
+                let rule = Rule::new(row).run(1, find);
+                let open = 3 + usize::from(has_vector);
+                let rule = rule.run(open, begin).run(open, by_name);
+                let rule = (1..open).rev().fold(rule, |rule, position| rule.run(position, delete));
+                rules.push(rule.run(0, to_make).run(0, by_name));
+            }
+        }
+        self.pass("loops over literals", None, rules);
     }
 
     /// Finds arrays that get a name, and assignments to items.
@@ -423,20 +800,28 @@ impl Builder<'_> {
                 .run(1, delete)
                 .run(0, make),
         ];
+        let tuple = placed.named_tuple;
+        let begin = self.to("start of array", set![open, tuple], placed.array_open.at(0));
+        let make_tuple = i32::from(self.code(Code::NewTuple(0))) - i32::from(names.at(0));
+        let make_tuple = self.gsub.shift("make tuple", vec![(names.into(), make_tuple)]);
+        let ending = |level: usize| placed.ending.at(level * ENDINGS + PUTS);
+        let put = (0..LEVELS).map(|level| (placed.assign.at(level), [ending(level)]));
+        let put = self.gsub.replace("put at end", put.collect::<Vec<_>>());
         for (index, name) in names.iter().enumerate() {
-            let begin = self.to("start of array", open.clone(), placed.array_open.at(index));
+            let by_name = self.cells.add[index];
             rules.push(
                 rule![name, assign, vector, open]
                     .run(3, begin)
+                    .run(3, by_name)
                     .run(2, delete)
                     .run(1, delete)
                     .run(0, make),
             );
-            rules.push(rule![name, assign, open].run(2, begin).run(1, delete).run(0, make));
+            for (open, make) in [(open.clone(), make), (tuple.into(), make_tuple)] {
+                let rule = rule![name, assign, open].run(2, begin).run(2, by_name);
+                rules.push(rule.run(1, delete).run(0, make));
+            }
 
-            let ending = |level: usize| placed.ending.at(level * ENDINGS + PUTS + index);
-            let put = (0..LEVELS).map(|level| (placed.assign.at(level), [ending(level)]));
-            let put = self.gsub.replace("put at end", put.collect::<Vec<_>>());
             let compounds = (0..LEVELS * COMPOUND.len()).map(|at| {
                 let (level, operator) = (at / COMPOUND.len(), at % COMPOUND.len());
                 let after = [
@@ -450,8 +835,11 @@ impl Builder<'_> {
                 .gsub
                 .replace("change and put at end", compounds.collect::<Vec<_>>());
             let targets = vec![
-                rule![close, assign].run(1, put).run(0, aside),
-                rule![close, placed.compound_assign].run(1, compounds).run(0, aside),
+                rule![close, assign].run(1, put).run(1, by_name).run(0, aside),
+                rule![close, placed.compound_assign]
+                    .run(1, compounds)
+                    .run(1, by_name)
+                    .run(0, aside),
             ];
             let targets = self.gsub.rules("target", None, targets);
             let find = vec![rule![name, close].run(1, targets).run(0, is_put)];
@@ -506,22 +894,21 @@ impl Builder<'_> {
         let opens = set![placed.open.at(0), placed.open_bracket.at(0)];
         let any = set![comma, close, close_bracket, separator];
         let mut rules = Vec::new();
-        for name in 0..NAMES {
-            let entries = [
-                (comma, [placed.array_comma.at(name)]),
-                (close_bracket, [placed.array_close.at(name)]),
-                (separator, [placed.array_separator.at(name)]),
-            ];
-            let next = self.gsub.replace("part of array", entries);
-            let fill = self
-                .gsub
-                .replace("end of fill", [(close_bracket, [placed.array_fill.at(name)])]);
+        let entries = [
+            (comma, [placed.array_comma.at(0)]),
+            (close_bracket, [placed.array_close.at(0)]),
+            (separator, [placed.array_separator.at(0)]),
+        ];
+        let next = self.gsub.replace("part of array", entries);
+        let fill = self.to("end of fill", close_bracket, placed.array_fill.at(0));
+        for (name, &by_name) in self.cells.add.iter().enumerate().take(NAMES) {
             let before = set![placed.array_open.at(name), placed.array_comma.at(name)];
-            rules.push(rule![any].back([before]).run(0, next));
+            rules.push(rule![any].back([before]).run(0, next).run(0, by_name));
             rules.push(
                 rule![close_bracket]
                     .back([placed.array_separator.at(name).into()])
-                    .run(0, fill),
+                    .run(0, fill)
+                    .run(0, by_name),
             );
         }
         for index in 0..TUPLE {
@@ -575,33 +962,53 @@ impl Builder<'_> {
         let (comma, close) = (Set::from(placed.comma.at(1)), Set::from(placed.close.at(0)));
         let aside = self.to("first index", comma.clone(), self.code(Code::Aside));
         let open: Set = placed.open.at(0).into();
+        let to_index = self.to("index", placed.close_bracket, self.code(Code::Index(0)));
+        let push = self.to("push", close.clone(), self.code(Code::Push(0)));
+        let swap = self.to("swap", close.clone(), self.code(Code::SwapItems(0)));
+        // what comes after the name, for each name
+        let by_name = |rest: Vec<Set>, then: Lookup| -> Vec<Rule> {
+            let last = rest.len();
+            let rules = names.iter().zip(&self.cells.add).map(|(name, &add)| {
+                let row = std::iter::once(Set::from(name)).chain(rest.iter().cloned());
+                Rule::new(row).run(last, then).run(last, add)
+            });
+            rules.collect()
+        };
+        let push = by_name(vec![close.clone()], push);
+        let push = self.gsub.rules("end of push", Some(close.clone()), push);
+        let searches: Vec<Lookup> = (0..NAMES)
+            .map(|name| {
+                let search = self.contains(name);
+                let search = placed.close.iter().map(|close| (close, search.clone()));
+                self.gsub.replace("search", search.collect::<Vec<_>>())
+            })
+            .collect();
+        let swap = by_name(vec![comma.clone(), close.clone()], swap);
+        let swap = swap.into_iter().map(|rule| rule.run(1, aside)).collect();
+        let swap = self.gsub.rules("end of swap", Some(set![comma, close]), swap);
+
         let mut rules = Vec::new();
-        for (index, name) in names.iter().enumerate() {
-            let to_index = self.to("index", placed.close_bracket, self.code(Code::Index(index)));
-            let push = self.to("push", close.clone(), self.code(Code::Push(index)));
-            let swap = self.to("swap", close.clone(), self.code(Code::SwapItems(index)));
-            let push = self.gsub.rules(
-                "end of push",
-                Some(close.clone()),
-                vec![rule![name, close].run(1, push)],
+        for (token, end) in [(Token::Push, push), (Token::Swap, swap)] {
+            let rule = rule![names, self.token(token), open].run(0, end);
+            rules.push(rule.run(2, delete).run(1, delete).run(0, delete));
+        }
+        for depth in 0..PARENS {
+            let close: Set = placed.close.at(depth).into();
+            let find = names.iter().zip(&searches);
+            let find = find.map(|(name, &search)| rule![name, close].run(1, search)).collect();
+            let find = self.gsub.rules("end of contains", Some(close), find);
+            let rule = rule![names, self.token(Token::Contains), placed.open.at(depth)].run(0, find);
+            rules.push(rule.run(2, delete).run(1, delete).run(0, delete));
+
+            let close: Set = placed.close_bracket.at(depth).into();
+            let find = by_name(vec![close.clone()], to_index);
+            let find = self.gsub.rules("end of index", Some(close), find);
+            rules.push(
+                rule![names, placed.open_bracket.at(depth)]
+                    .run(0, find)
+                    .run(1, delete)
+                    .run(0, delete),
             );
-            let swap = vec![rule![name, comma, close].run(2, swap).run(1, aside)];
-            let swap = self.gsub.rules("end of swap", Some(set![comma, close]), swap);
-            for (token, end) in [(Token::Push, push), (Token::Swap, swap)] {
-                let rule = rule![name, self.token(token), open].run(0, end);
-                rules.push(rule.run(2, delete).run(1, delete).run(0, delete));
-            }
-            for depth in 0..PARENS {
-                let close: Set = placed.close_bracket.at(depth).into();
-                let find = vec![rule![name, close].run(1, to_index)];
-                let find = self.gsub.rules("end of index", Some(close), find);
-                rules.push(
-                    rule![name, placed.open_bracket.at(depth)]
-                        .run(0, find)
-                        .run(1, delete)
-                        .run(0, delete),
-                );
-            }
         }
         self.pass("indexes", None, rules);
     }
@@ -613,27 +1020,45 @@ impl Builder<'_> {
         let opened = |depth| placed.opened.at(block(Block::For, depth));
         self.add_gaps(&self.blocks_of(placed.opened, &[Block::For]), 3);
 
-        let item = |name| {
-            [
-                self.vm.glyph(Code::HasItem(name)),
-                placed.array_check.at(0),
-                self.vm.glyph(Code::Index(name)),
-            ]
-        };
-        let item = names.iter().enumerate().map(|(index, name)| (name, item(index)));
-        let item = self.gsub.replace("next item", item.collect::<Vec<_>>());
+        let check = |name| [self.vm.glyph(Code::HasItem(name)), placed.array_check.at(0)];
+        let load = |name| self.vm.glyph(Code::Index(name));
+        let item = |(index, name)| (name, [check(index).as_slice(), &[load(index)]].concat());
+        let item = self
+            .gsub
+            .replace("next item", names.iter().enumerate().map(item).collect::<Vec<_>>());
+        let is_there = names.iter().enumerate().map(|(index, name)| (name, check(index)));
+        let is_there = self.gsub.replace("check item", is_there.collect::<Vec<_>>());
+        let load = names.iter().enumerate().map(|(index, name)| (name, [load(index)]));
+        let load = self.gsub.replace("load item", load.collect::<Vec<_>>());
+        let first_store = self.code(Code::Store(Tag::Name(0)));
+        let stores = Set::from(first_store..=first_store + NAMES as Glyph - 1);
         let headers = self.blocks_of(placed.opened, &[Block::For]);
-        let stores: Vec<Lookup> = (0..NAMES)
-            .map(|name| self.to("store item", headers.clone(), self.code(Code::Store(Tag::Name(name)))))
-            .collect();
+        let store = self.to("store item", headers, self.code(Code::Store(Tag::Name(0))));
         let mut rules = Vec::new();
         for depth in 0..BLOCKS {
             let start = self.to("start of array loop", placed.loop_name, placed.array_loop.at(depth));
-            for (name, &store) in stores.iter().enumerate() {
+            for name in 0..NAMES {
                 let rule = rule![placed.loop_name.at(name), names, placed.boundary, opened(depth)];
                 rules.push(
                     rule.run(3, store)
+                        .run(3, self.cells.add[name])
                         .run(1, item)
+                        .run(2, self.cells.add[depth])
+                        .run(0, start),
+                );
+                let rule = rule![
+                    placed.loop_name.at(name),
+                    names,
+                    stores,
+                    names,
+                    placed.boundary,
+                    opened(depth)
+                ];
+                rules.push(
+                    rule.run(5, store)
+                        .run(5, self.cells.add[name])
+                        .run(3, load)
+                        .run(1, is_there)
                         .run(2, self.cells.add[depth])
                         .run(0, start),
                 );
@@ -643,26 +1068,263 @@ impl Builder<'_> {
         self.remove_gaps();
     }
 
-    /// Finds assignments to names that are not `mut`.
+    /// Puts what kind of declaration it is before every name that is declared.
     fn declarations(&mut self) {
         let placed = self.placed;
         let names = self.lexer.names;
-        let (start, mutable, end) = (
-            self.token(Token::Let),
-            self.token(Token::Mut),
-            self.token(Token::Semicolon),
-        );
-        let [fix, make_mutable, make_late] = [placed.fixed, placed.mutable, placed.late]
-            .map(|to| self.gsub.shift("declare", vec![(names.into(), names.distance_to(to))]));
+        let [start, mutable, end, open, comma] =
+            [Token::Let, Token::Mut, Token::Semicolon, Token::OpenParen, Token::Comma].map(|token| self.token(token));
+        let (function, for_token) = (self.token(Token::Fn), self.token(Token::For));
+        let delete = self.cells.delete;
+        let refuse = self.to("mutable loop variable", mutable.clone(), placed.wrong);
+
+        let words = set![start, mutable];
+        let to_kind = DECLARATIONS.map(|kind| self.to("kind of declaration", words.clone(), self.undeclared(kind)));
+        let before_name = DECLARATIONS.map(|kind| {
+            let entries = names.iter().map(|name| (name, [self.undeclared(kind), name]));
+            self.gsub.replace("declaration", entries.collect::<Vec<_>>())
+        });
+        let [fixed, changing, late, looped, parameter] = DECLARATIONS.map(|kind| kind as usize);
+        let next = |kind: usize| [comma.clone(), names.into(), self.undeclared(DECLARATIONS[kind]).into()];
+        let function_start = [open.clone(), names.into(), function];
         let rules = vec![
-            rule![start, names, end].run(1, make_late),
-            rule![start, mutable, names, end].run(2, make_late),
-            rule![set![start, self.token(Token::For)], names].run(1, fix),
-            rule![mutable, names].run(1, make_mutable),
+            rule![for_token, mutable].run(1, refuse),
+            rule![start, names, end].run(0, to_kind[late]),
+            rule![start, mutable, names, end].run(1, to_kind[late]).run(0, delete),
+            rule![start, names].run(0, to_kind[fixed]),
+            rule![start, mutable, names].run(1, to_kind[changing]).run(0, delete),
+            rule![mutable, names]
+                .back(function_start.clone())
+                .run(0, to_kind[parameter]),
+            rule![mutable, names].back(next(parameter)).run(0, to_kind[parameter]),
+            rule![mutable, names].run(0, to_kind[changing]),
+            rule![for_token, names].run(1, before_name[looped]),
+            rule![names].back(function_start).run(0, before_name[parameter]),
+            rule![names].back(next(parameter)).run(0, before_name[parameter]),
+            rule![names].back([open.clone(), start]).run(0, before_name[fixed]),
+            rule![names].back([open, for_token]).run(0, before_name[looped]),
+            rule![names].back(next(fixed)).run(0, before_name[fixed]),
+            rule![names].back(next(changing)).run(0, before_name[fixed]),
+            rule![names].back(next(looped)).run(0, before_name[looped]),
         ];
         self.pass("declarations", None, rules);
+    }
 
-        let assigns = set![self.token(Token::Assign), self.lexer.any(&COMPOUND)];
+    /// The glyph before a name that is declared, until it knows its level.
+    fn undeclared(&self, kind: Declaration) -> Glyph {
+        self.placed.undeclared.at(kind as usize)
+    }
+
+    /// A name that is declared again in a block of a block gets another number in there, so that the outer one is still
+    /// what it was after that. The numbers for that come from the end.
+    fn shadows(&mut self) {
+        let placed = self.placed;
+        let names = self.lexer.names;
+        let kinds = |kinds: &[Declaration]| -> Set {
+            let glyphs = kinds
+                .iter()
+                .flat_map(|&kind| (0..LEVELS).map(move |level| declared(kind, level)));
+            glyphs.map(|index| placed.declared.at(index)).collect()
+        };
+        let in_statement = kinds(&[Declaration::Fixed, Declaration::Mutable, Declaration::Late]);
+        let before_block = kinds(&[Declaration::Loop, Declaration::Parameter]);
+
+        let to_plain = self.to("name of declaration", names, placed.plain.at(0));
+        let to_shadow = vec![(placed.plain.into(), placed.plain.distance_to(placed.shadow))];
+        let to_shadow = self.gsub.shift("shadow", to_shadow);
+        let mut rules = Vec::new();
+        for (index, name) in names.iter().enumerate() {
+            let first = index * LEVELS;
+            let checks: Vec<Lookup> = (0..=EXACT_LEVELS)
+                .map(|outer| self.shadow_check(first, outer, to_shadow))
+                .collect();
+            for kind in DECLARATIONS {
+                let is_before_block = matches!(kind, Declaration::Loop | Declaration::Parameter);
+                for level in 0..LEVELS {
+                    let own = (level + usize::from(is_before_block)).min(LEVELS - 1);
+                    let rule = rule![placed.declared.at(declared(kind, level)), name]
+                        .run(1, to_plain)
+                        .run(1, self.cells.add[index * LEVELS + own]);
+                    // a function has its own names anyway
+                    let has_checks = kind != Declaration::Parameter && own > 0;
+                    let checks = checks.iter().take(own + 1).filter(|_| has_checks);
+                    rules.push(rule.run_all(1, checks.copied()));
+                }
+            }
+        }
+        self.pass("names of declarations", None, rules);
+        self.scopes(&in_statement, &before_block);
+
+        let settle = [
+            (Declaration::Fixed, placed.fixed),
+            (Declaration::Mutable, placed.mutable),
+            (Declaration::Late, placed.late),
+            (Declaration::Loop, placed.fixed),
+            (Declaration::Parameter, placed.mutable),
+        ];
+        let settle = settle.map(|(kind, to)| {
+            let entries = (0..NAMES * LEVELS).flat_map(|at| {
+                let name = at / LEVELS;
+                [
+                    (placed.plain.at(at), [to.at(name)]),
+                    (placed.shadow.at(at), [to.at(other_name(name))]),
+                ]
+            });
+            let settle = self.gsub.replace("declared name", entries.collect::<Vec<_>>());
+            rule![kinds(&[kind]), set![placed.plain, placed.shadow]]
+                .run(1, settle)
+                .run(0, self.cells.delete)
+        });
+        self.pass("declared names", None, settle.into());
+    }
+
+    /// Makes a declaration a shadow if there is one on an outer level that it can see, which is in a block that is still
+    /// open. `first` is where the levels of the name start. The last check is for all of the levels that are left, and
+    /// takes blocks that are closed for open ones.
+    fn shadow_check(&mut self, first: usize, outer: usize, to_shadow: Lookup) -> Lookup {
+        let placed = self.placed;
+        let on_level = |level: usize| set![placed.plain.at(first + level), placed.shadow.at(first + level)];
+        let is_exact = outer < EXACT_LEVELS;
+        let last = if is_exact { outer } else { LEVELS - 1 };
+
+        let mut filter: Set = (outer..=last)
+            .flat_map(|level| on_level(level).iter().collect::<Vec<_>>())
+            .collect();
+        if outer > 0 {
+            filter = set![filter, placed.close_brace.range(0..outer)];
+        }
+
+        let rules = (outer.max(1)..LEVELS).map(|level| {
+            let seen: Set = (outer..=last.min(level))
+                .flat_map(|other| {
+                    let plain = (other < level).then_some(placed.plain.at(first + other));
+                    plain.into_iter().chain([placed.shadow.at(first + other)])
+                })
+                .collect();
+            rule![placed.plain.at(first + level)].back([seen]).run(0, to_shadow)
+        });
+        let rules = rules.collect();
+        self.gsub.rules("is a shadow", Some(filter), rules)
+    }
+
+    /// Finds where each shadow starts and ends, and gives the name its other number in between.
+    fn scopes(&mut self, in_statement: &Set, before_block: &Set) {
+        let placed = self.placed;
+        self.add_gaps(&placed.shadow.into(), 2);
+        let start = |level: usize| placed.scope_start.at(level);
+        let after_statement = placed.semicolon.iter().enumerate();
+        let after_statement = after_statement.map(|(level, end)| (end, [start(level), end]));
+        let in_block = placed.open_brace.iter().enumerate();
+        let in_block = in_block.map(|(depth, open)| (open, [start(depth + 1), open]));
+        let starts: Vec<_> = after_statement.chain(in_block).collect();
+        let start = self.gsub.replace("start of scope", starts);
+        let end = self.before("end of scope", &placed.close_brace.into(), placed.scope_end.at(0));
+        let mut rules = Vec::new();
+        for level in 1..LEVELS {
+            let shadow = |name: usize| placed.shadow.at(name * LEVELS + level);
+            let here: Set = (0..NAMES).map(shadow).collect();
+            let close = placed.close_brace.at(level - 1);
+            let to_end = (0..NAMES).map(|name| rule![shadow(name), close].run(1, end).run(1, self.cells.add[name]));
+            let to_end = to_end.collect();
+            let to_end = self.gsub.rules("find end of scope", Some(close.into()), to_end);
+            for (kinds, at) in [
+                (in_statement, placed.semicolon.at(level)),
+                (before_block, placed.open_brace.at(level - 1)),
+            ] {
+                let to_start = (0..NAMES).map(|name| {
+                    rule![shadow(name), at]
+                        .run(1, start)
+                        .run(1, self.cells.add[name * LEVELS])
+                });
+                let to_start = to_start.collect();
+                let to_start = self.gsub.rules("find start of scope", Some(at.into()), to_start);
+                rules.push(rule![kinds, here].run(1, to_end).run(1, to_start));
+            }
+        }
+        self.pass("scopes", None, rules);
+        self.remove_gaps();
+
+        self.check_shadows();
+        self.rename_shadows();
+    }
+
+    /// Each name only has one other number, and only if no other name has that.
+    fn check_shadows(&mut self) {
+        let placed = self.placed;
+        let shadows: Set = placed.shadow.into();
+        let refuse = self.before("shadow in a shadow", &shadows, placed.wrong);
+        let too_many = self.before("no number left", &shadows, self.lexer.token(Token::TooManyNames));
+        let counts = self.lexer.name_counts();
+        let taken = (0..NAMES).map(|name| {
+            let here = placed.shadow.range(name * LEVELS..(name + 1) * LEVELS);
+            rule![here, counts.range(other_name(name) + 1..counts.len())].run(0, too_many)
+        });
+        let taken = taken.collect();
+        let taken = self.gsub.rules("number is taken", Some(counts.into()), taken);
+
+        let mut rules = Vec::new();
+        for name in 0..NAMES {
+            let first = name * LEVELS;
+            let starts = placed.scope_start.range(first..first + LEVELS);
+            let around = (0..LEVELS).map(|level| {
+                let same = Set::from(placed.scope_start.at(first + level));
+                rule![placed.shadow.at(first + level)]
+                    .back([starts.minus(&same)])
+                    .run(0, refuse)
+            });
+            let around = around.collect();
+            let filter = set![starts, placed.scope_end.at(name)];
+            let around = self.gsub.rules("already in a shadow", Some(filter), around);
+
+            let here = placed.shadow.range(first..first + LEVELS);
+            rules.push(rule![here].run(0, taken).run(0, around));
+        }
+        self.pass("check shadows", None, rules);
+    }
+
+    fn rename_shadows(&mut self) {
+        let placed = self.placed;
+        // some methods already have the name in their instructions, and so do patterns
+        let uses = |name: usize| {
+            let codes = [
+                Code::Store(Tag::Name(name)),
+                Code::Length(name),
+                Code::HasItem(name),
+                Code::Index(name),
+            ];
+            let codes = codes.map(|code| self.vm.glyph(code));
+            [&[self.lexer.names.at(name)], codes.as_slice()].concat()
+        };
+        let entries = (0..NAMES).flat_map(|name| {
+            let others = uses(other_name(name)).into_iter().map(|other| [other]);
+            uses(name).into_iter().zip(others).collect::<Vec<_>>()
+        });
+        let rename = self.gsub.replace("other name", entries.collect::<Vec<_>>());
+        let refuse = self.before("too many uses", &placed.scope_start.into(), placed.wrong);
+        let mut rules = Vec::new();
+        for name in 0..NAMES {
+            let first = name * LEVELS;
+            let start = placed.scope_start.range(first..first + LEVELS);
+            let here: Set = uses(name).into_iter().collect();
+            let filter = Some(set![here, placed.scope_end.at(name)]);
+            let some = (1..=RENAMED_AT_ONCE).rev().map(|count| {
+                let row = std::iter::once(start.clone()).chain(std::iter::repeat_n(here.clone(), count));
+                (1..=count).fold(Rule::new(row), |rule, position| rule.run(position, rename))
+            });
+            let some = some.collect();
+            let some = self.gsub.rules("rename uses", filter.clone(), some);
+            let left = vec![rule![start, here].run(0, refuse)];
+            let left = self.gsub.rules("uses that are left", filter, left);
+            rules.push(rule![start].run_all(0, [some; 6]).run(0, left));
+        }
+        self.pass("rename shadows", None, rules);
+    }
+
+    /// Finds assignments to names that are not `mut`.
+    fn mutability(&mut self) {
+        let placed = self.placed;
+        let names = self.lexer.names;
+        let assigns = set![placed.assign, placed.compound_assign];
         let refuse = self.to("cannot assign twice", names, placed.immutable);
         let rules = (0..NAMES)
             .map(|name| {
@@ -686,7 +1348,46 @@ impl Builder<'_> {
             entries.push((placed.mutable.at(index), vec![name]));
             entries.push((placed.late.at(index), vec![]));
         }
+        let scopes = set![placed.scope_start, placed.scope_end];
+        entries.extend(scopes.iter().map(|glyph| (glyph, vec![])));
         self.change("no declarations", entries);
+    }
+
+    /// The numbers, strings and so on that can be a pattern, as they are once strings are one glyph.
+    fn values_in_patterns(&self, minus: Glyph) -> Vec<Vec<Set>> {
+        let var = self.cells.var;
+        let values = [vec![Set::from(var.small)], var.wide().map(Set::from).to_vec()];
+        let signed = values
+            .iter()
+            .map(|value| [&[Set::from(minus)], value.as_slice()].concat());
+        values.iter().cloned().chain(signed).collect()
+    }
+
+    /// An arm that ends with a block does not need a comma after it, but the next pass counts on them.
+    fn commas_between_arms(&mut self) {
+        let close = self.lexer.token(Token::CloseBrace);
+        let comma = self.lexer.token(Token::Comma);
+        let insert = self.gsub.replace("comma after arm", [(close, [close, comma])]);
+        let after_value = self.lexer.any(&[
+            Token::FatArrow,
+            Token::Bar,
+            Token::Range,
+            Token::RangeInclusive,
+            Token::If,
+        ]);
+        let any = set![self.lexer.names, self.token(Token::Otherwise)];
+        let after_any = self.lexer.any(&[Token::FatArrow, Token::If]);
+
+        let mut patterns = self.values_in_patterns(self.placed.minus);
+        for pattern in &mut patterns {
+            pattern.push(after_value.clone());
+        }
+        patterns.push(vec![any, after_any]);
+        let rules = patterns
+            .into_iter()
+            .map(|pattern| rule![close].ahead(pattern).run(0, insert))
+            .collect();
+        self.pass("commas between arms", None, rules);
     }
 
     /// Finds operators without something to work on, and values without an operator between them.
@@ -694,7 +1395,7 @@ impl Builder<'_> {
         let names: Set = self.lexer.names.into();
         let var = self.cells.var;
         let value = set![names, var.first()];
-        let blocks = [Token::If, Token::Loop, Token::OpenBrace];
+        let blocks = [Token::If, Token::Loop, Token::Match, Token::OpenBrace];
         let opens = [
             Token::OpenParen,
             Token::OpenBracket,
@@ -745,6 +1446,8 @@ impl Builder<'_> {
             Token::StringEnd,
             Token::Length,
             Token::Absolute,
+            Token::IsEmpty,
+            Token::Sum,
         ];
         let operand = set![names, var.small, var.groups[0], self.lexer.any(&ends)];
         let (minus, star, reference) = (
@@ -754,13 +1457,15 @@ impl Builder<'_> {
         );
         let to_sign = self.to("to sign", minus.clone(), self.placed.minus);
 
-        let strings = self.lexer.piece_tokens;
+        let (strings, same) = (self.lexer.piece_tokens, self.lexer.same_tokens);
         let to_value = self.gsub.shift(
             "string value",
-            vec![(
-                strings.into(),
-                i32::from(var.special(STRING)) - i32::from(strings.at(0)),
-            )],
+            [strings, same]
+                .map(|family| {
+                    let distance = i32::from(var.special(STRING)) - i32::from(family.at(0));
+                    (family.into(), distance)
+                })
+                .into(),
         );
         let start = self.token(Token::StringStart);
         let prints = self.lexer.any(&[Token::PrintLine, Token::Print]);
@@ -773,6 +1478,11 @@ impl Builder<'_> {
             rule![reference].run(0, delete),
             rule![start].back([self.token(Token::OpenParen), prints]),
             value.run(2, delete).run(1, to_value).run(0, delete),
+            rule![start, strings, same, self.token(Token::StringEnd)]
+                .run(3, delete)
+                .run(2, to_value)
+                .run(1, delete)
+                .run(0, delete),
         ];
         self.pass("operands", None, rules);
     }
@@ -877,11 +1587,92 @@ impl Builder<'_> {
         self.pass("boundaries", None, vec![rule![ends].run(0, insert)]);
     }
 
+    /// Turns the arms of a `match` into `if` and `else`. They are as deep as the `match` itself, which leaves its value
+    /// where a `for` has its limit.
+    fn arms(&mut self) {
+        let placed = self.placed;
+        let delete = self.cells.delete;
+        let names = self.lexer.names;
+        let boundary = placed.boundary.at(0);
+        let [if_token, else_token, otherwise, arrow, bar, start] = [
+            Token::If,
+            Token::Else,
+            Token::Otherwise,
+            Token::FatArrow,
+            Token::Bar,
+            Token::OpenBrace,
+        ]
+        .map(|token| self.lexer.token(token));
+        let operator = |token: Token| {
+            let index = BINARY.iter().position(|(other, _)| *other == token);
+            placed.binary.at(binary(0, index.expect("an operator")))
+        };
+        let [equal, from, below, up_to, and, or] =
+            [Token::Eq, Token::Ge, Token::Lt, Token::Le, Token::And, Token::Or].map(operator);
+
+        let (arm_end, subject) = (placed.comma.at(0), placed.subject);
+        let mut head = |name: &str, then: &[Glyph]| {
+            let next = [&[boundary, placed.close_arm, else_token], then].concat();
+            self.gsub
+                .replace(name, [(start, [&[start], then].concat()), (arm_end, next)])
+        };
+        let is_equal = head("arm for a value", &[if_token, subject, equal]);
+        let is_from = head("arm for a range", &[if_token, subject, from]);
+        let always = head("arm for anything", &[]);
+        let always_named = head("arm for anything with a name", &[subject]);
+        let if_named = head("arm with a guard", &[if_token, subject]);
+        let or_equal = self.gsub.replace("or a value", [(bar, [or, subject, equal])]);
+        let or_from = self.gsub.replace("or a range", [(bar, [or, subject, from])]);
+        let end_of_range = [(placed.range.at(0), below), (placed.range.at(1), up_to)];
+        let end_of_range = end_of_range.map(|(range, operator)| (range, [and, subject, operator]));
+        let end_of_range = self.gsub.replace("end of range in pattern", end_of_range);
+        let distance = i32::from(self.code(Code::Store(Tag::Name(0)))) - i32::from(names.at(0));
+        let bind = self.gsub.shift("bind", vec![(names.into(), distance)]);
+        let refuse = self.to("guard after a value", if_token, placed.wrong);
+        let [to_if, to_else] = placed
+            .open_arm
+            .map(|open| self.gsub.replace("body of arm", [(arrow, [boundary, open])]));
+
+        let ranges = placed.range.range(0..2);
+        let first = set![start, arm_end];
+        let mut rules = Vec::new();
+        for pattern in self.values_in_patterns(placed.unary.at(0)) {
+            let after = pattern.len() + 1;
+            for (before, equal, from) in [(first.clone(), is_equal, is_from), (bar.into(), or_equal, or_from)] {
+                let row = std::iter::once(before).chain(pattern.iter().cloned());
+                let row = |last: Option<Set>| Rule::new(row.clone().chain(last));
+                rules.push(row(Some(if_token.into())).run(after, refuse));
+                rules.push(row(Some(ranges.clone())).run(after, end_of_range).run(0, from));
+                rules.push(row(None).ahead([set![arrow, bar]]).run(0, equal));
+            }
+        }
+        rules.extend([
+            rule![first, otherwise, arrow]
+                .run(2, to_else)
+                .run(1, delete)
+                .run(0, always),
+            rule![first, otherwise, if_token].run(1, delete).run(0, always),
+            rule![first, names, arrow]
+                .run(2, to_else)
+                .run(1, bind)
+                .run(0, always_named),
+            rule![first, names, if_token]
+                .run(2, delete)
+                .run(1, bind)
+                .run(0, if_named),
+            rule![arrow].run(0, to_if),
+        ]);
+        self.pass("arms", None, rules);
+    }
+
     fn levels(&mut self) {
         let placed = self.placed;
         let one = |token| self.lexer.token(token);
         let tagged: Vec<Vec<(Glyph, Glyph)>> = (0..LEVELS)
             .map(|level| {
+                // outside of all blocks these are wrong anyway
+                let depth = level.saturating_sub(1);
+                let [open_if, open_else] = [Block::If, Block::Else].map(|kind| placed.opened.at(block(kind, depth)));
                 let mut entries = vec![
                     (
                         one(Token::OpenBrace),
@@ -906,7 +1697,15 @@ impl Builder<'_> {
                     (one(Token::Continue), placed.leave.at(level * 3 + 2)),
                     (one(Token::While), placed.repeat.at(level * 2)),
                     (one(Token::Loop), placed.repeat.at(level * 2 + 1)),
+                    (placed.subject, self.code(Code::Load(Tag::Limit(depth)))),
+                    (placed.open_arm[0], open_if),
+                    (placed.open_arm[1], open_else),
+                    (placed.close_arm, placed.closed.at(block(Block::If, depth))),
                 ];
+                for kind in DECLARATIONS {
+                    let to = placed.declared.at(declared(kind, level));
+                    entries.push((placed.undeclared.at(kind as usize), to));
+                }
                 for (index, token) in COMPOUND.into_iter().enumerate() {
                     entries.push((one(token), placed.compound_assign.at(level * COMPOUND.len() + index)));
                 }
@@ -914,9 +1713,12 @@ impl Builder<'_> {
             })
             .collect();
         let raw: Set = tagged[0].iter().map(|(from, _)| *from).collect();
+        // these turn into the same for the first two levels, so nothing can tell its own from them
+        let in_arms = [placed.subject, placed.open_arm[0], placed.open_arm[1], placed.close_arm];
         let after = (0..LEVELS)
             .map(|level| {
-                let mut after: Set = tagged[level][2..].iter().map(|&(_, to)| to).collect();
+                let on_level = tagged[level][2..].iter().filter(|(from, _)| !in_arms.contains(from));
+                let mut after: Set = on_level.map(|&(_, to)| to).collect();
                 if level > 0 {
                     after = set![after, placed.open_brace.at(level - 1)];
                 }
@@ -984,6 +1786,7 @@ impl Builder<'_> {
             (self.token(Token::For), Block::For),
             (self.token(Token::Fn), Block::Function),
             (self.token(Token::Main), Block::Main),
+            (self.token(Token::Match), Block::Match),
         ];
         let mut open_as = |kind: Block| {
             let distance = i32::from(placed.opened.at(block(kind, 0))) - i32::from(placed.open_brace.at(0));
@@ -1004,24 +1807,33 @@ impl Builder<'_> {
         let (var, closes) = (self.cells.var, set![placed.close, placed.close_bracket]);
         let values = set![names, var.small, var.groups[0], closes, self.vm.code];
         let bare = self.blocks_of(placed.opened, &[Block::Bare]);
-        let refuse = self.to("block in condition", bare.clone(), placed.wrong);
+        let matches = self.blocks_of(placed.opened, &[Block::Match]);
+        let refuse = self.to("block in condition", set![bare, matches], placed.wrong);
+        // commas between arms are not told from others in parentheses
+        let in_parentheses = Set::from(placed.boundary).minus(&placed.boundary.at(0).into());
         self.pass(
             "blocks in conditions",
             None,
-            vec![rule![bare].back([placed.boundary.into(), values]).run(0, refuse)],
+            vec![
+                rule![bare].back([placed.boundary.into(), values]).run(0, refuse),
+                rule![matches].back([in_parentheses]).run(0, refuse),
+            ],
         );
 
+        let closes = KINDS.map(|kind| {
+            let entries =
+                (0..BLOCKS).map(|depth| (placed.close_brace.at(depth), [placed.closed.at(block(kind, depth))]));
+            self.gsub
+                .replace(format!("close {kind:?}"), entries.collect::<Vec<_>>())
+        });
         let rules = (0..BLOCKS)
             .map(|depth| {
                 let close = placed.close_brace.at(depth);
                 let opened = |kind| placed.opened.at(block(kind, depth));
                 let rules = KINDS
                     .into_iter()
-                    .map(|kind| {
-                        let to = placed.closed.at(block(kind, depth));
-                        let change = self.gsub.replace(format!("close {kind:?}"), [(close, [to])]);
-                        rule![close].back([opened(kind).into()]).run(0, change)
-                    })
+                    .zip(closes)
+                    .map(|(kind, change)| rule![close].back([opened(kind).into()]).run(0, change))
                     .collect();
                 let filter = KINDS.into_iter().map(opened).collect();
                 rule![close].run(0, self.gsub.rules("close block", Some(filter), rules))
@@ -1098,12 +1910,32 @@ impl Builder<'_> {
         let start = self
             .gsub
             .shift("loop name", vec![(names.into(), names.distance_to(placed.loop_name))]);
-        let rule = rule![self.token(Token::For), names, self.token(Token::In)];
-        self.pass(
-            "for headers",
-            None,
-            vec![rule.run(2, delete).run(1, start).run(0, delete)],
-        );
+        let (for_token, in_token) = (self.token(Token::For), self.token(Token::In));
+        let mut rules = vec![
+            rule![for_token, names, in_token]
+                .run(2, delete)
+                .run(1, start)
+                .run(0, delete),
+        ];
+        // `for (i, x) in a.enumerate()`, where the index is what the loop counts with
+        let enumerate = self.token(Token::Enumerate);
+        let mark = self.lexer.token(Token::Enumerate);
+        let twice = names.iter().map(|name| (name, [name, mark, name]));
+        let twice = self.gsub.replace("array twice", twice.collect::<Vec<_>>());
+        let twice = rule![names, enumerate].run(1, delete).run(0, twice);
+        self.pass("enumerate", None, vec![twice]);
+        let index = self.to("store index", enumerate.clone(), self.code(Code::Store(Tag::Name(0))));
+        for (name, &by_name) in names.iter().zip(&self.cells.add) {
+            let rule = rule![for_token, open, name, comma, names, close, in_token, names, enumerate];
+            let rule = rule
+                .run(8, index)
+                .run(8, by_name)
+                .run(6, delete)
+                .run(5, delete)
+                .run(4, start);
+            rules.push((0..4).rev().fold(rule, |rule, position| rule.run(position, delete)));
+        }
+        self.pass("for headers", None, rules);
     }
 
     fn assignments(&mut self) {
@@ -1185,6 +2017,132 @@ impl Builder<'_> {
         self.add_gaps(&placed.ending.into(), 1);
         self.pass("endings", None, rules);
         self.remove_gaps();
+    }
+
+    /// `.rev()` and `.step_by(x)`. These loops add to the name at the start of every turn, and count the turns that are
+    /// left up to zero, with the instruction that loops over arrays also end with.
+    fn steps(&mut self) {
+        let placed = self.placed;
+        let names = self.lexer.names;
+        let delete = self.cells.delete;
+        let [reverse, step_by] = [Token::Reverse, Token::StepBy].map(|token| self.lexer.token(token));
+
+        let numbers = self.cells.var.small.range(1..1000);
+        let atoms = numbers.iter().map(|number| (number, Step::Number(number)));
+        let atoms: Vec<_> = atoms
+            .chain(names.iter().enumerate().map(|(index, name)| (name, Step::Name(index))))
+            .collect();
+        let mut start = |name: &str, atoms: Vec<(Glyph, Step)>, is_reverse: bool| {
+            let entries = atoms
+                .into_iter()
+                .map(|(from, step)| (from, self.start_of_steps(step, is_reverse)));
+            let entries: Vec<_> = entries.collect();
+            self.gsub.replace(name, entries)
+        };
+        let forwards = start("steps", atoms.clone(), false);
+        let backwards = start("steps back", atoms, true);
+        let one_by_one = start("one by one back", vec![(reverse, Step::One)], true);
+        let atom = set![names, numbers];
+        let rules = vec![
+            rule![reverse, step_by, atom]
+                .run(2, backwards)
+                .run(1, delete)
+                .run(0, delete),
+            rule![step_by, atom].run(1, forwards).run(0, delete),
+            rule![reverse].run(0, one_by_one),
+        ];
+        self.pass("starts of steps", None, rules);
+
+        // the name comes from before the range, and the depth from the block
+        let settle = WAITING.iter().map(|&code| (self.waiting(code), [self.code(code)]));
+        let settle = self.gsub.replace("settle", settle.collect::<Vec<_>>());
+        let first_store = self.to("store first", placed.range, self.code(Code::Store(Tag::Name(0))));
+        let is_empty = [false, true].map(|is_inclusive| self.waiting(Code::ExitIfEmpty(0, is_inclusive)));
+        let to_inclusive = self.to("with the end", is_empty[0], is_empty[1]);
+        let place = |codes: &[Code]| -> Vec<Set> { codes.iter().map(|&code| self.waiting(code).into()).collect() };
+        let layouts = [false, true].map(|is_reverse| steps_layout(is_reverse).concat());
+        let mut by_name = Vec::new();
+        let mut by_depth = Vec::new();
+        for codes in &layouts {
+            for (index, &add) in self.cells.add.iter().enumerate().take(NAMES) {
+                for is_inclusive in [false, true] {
+                    let ranges: Set = (0..DEPTHS)
+                        .map(|paren| placed.range.at(paren * 2 + usize::from(is_inclusive)))
+                        .collect();
+                    let row = [placed.loop_name.at(index).into(), ranges]
+                        .into_iter()
+                        .chain(place(codes));
+                    let mut rule = Rule::new(row).run(1, first_store).run(1, add);
+                    for (position, code) in codes.iter().enumerate() {
+                        if is_inclusive && *code == Code::ExitIfEmpty(0, false) {
+                            rule = rule.run(position + 2, to_inclusive);
+                        }
+                        if has_name(*code) {
+                            rule = rule.run(position + 2, settle).run(position + 2, add);
+                        }
+                    }
+                    by_name.push(rule.run(0, delete));
+                }
+            }
+
+            let codes: Vec<Code> = codes.iter().copied().filter(|&code| !has_name(code)).collect();
+            for (depth, &add) in self.cells.add.iter().enumerate().take(BLOCKS) {
+                let row = place(&codes).into_iter().map(|glyph| {
+                    if glyph == is_empty[0].into() {
+                        is_empty.into_iter().collect()
+                    } else {
+                        glyph
+                    }
+                });
+                let row = row.chain([placed.opened.at(block(Block::For, depth)).into()]);
+                let rule = Rule::new(row).run(codes.len(), delete);
+                let positions = 0..codes.len();
+                by_depth.push(positions.fold(rule, |rule, position| rule.run(position, settle).run(position, add)));
+            }
+        }
+        let filter = set![placed.loop_name, placed.range, placed.waiting];
+        self.pass("names of steps", Some(filter), by_name);
+        let filter = set![placed.waiting, self.blocks_of(placed.opened, &[Block::For])];
+        self.pass("depths of steps", Some(filter), by_depth);
+    }
+
+    fn waiting(&self, code: Code) -> Glyph {
+        let index = WAITING.iter().position(|&other| other == code);
+        self.placed.waiting.at(index.expect("something that waits"))
+    }
+
+    /// Everything between the end of the range and the body.
+    fn start_of_steps(&self, step: Step, is_reverse: bool) -> Vec<Glyph> {
+        let one = self.cells.var.small.at(1);
+        let by_step = |op| match step {
+            Step::One => vec![self.code(Code::OpNumber(op)), one],
+            Step::Number(number) => vec![self.code(Code::OpNumber(op)), number],
+            Step::Name(name) => vec![self.code(Code::Op(op, Tag::Name(name)))],
+        };
+        let (back, forth) = if is_reverse {
+            (Op::Add, Op::Sub)
+        } else {
+            (Op::Sub, Op::Add)
+        };
+        let turns = if matches!(step, Step::One) {
+            Vec::new()
+        } else {
+            by_step(Op::Div)
+        };
+        let count = vec![self.code(Code::Negate), self.code(Code::OpNumber(Op::Sub)), one];
+
+        let [first, second, third, last] =
+            steps_layout(is_reverse).map(|codes| codes.into_iter().map(|code| self.waiting(code)).collect());
+        [
+            first,
+            [turns, count].concat(),
+            second,
+            by_step(back),
+            third,
+            by_step(forth),
+            last,
+        ]
+        .concat()
     }
 
     fn for_loops(&mut self) {
@@ -1341,6 +2299,7 @@ impl Builder<'_> {
                 .flat_map(|(index, _)| (0..DEPTHS).map(move |depth| placed.binary.at(binary(depth, index))))
                 .collect()
         };
+        self.method_operators();
         let levels = [Level::Product, Level::Sum, Level::Comparison, Level::Compound];
         let mut rules = Vec::new();
         for level in levels {
@@ -1401,6 +2360,7 @@ impl Builder<'_> {
                         Level::Sum | Level::Or => 1,
                         Level::Comparison => 2,
                         Level::Compound => 3,
+                        Level::Method => METHOD,
                     };
                 let here: Set = members.iter().map(|&(glyph, _)| glyph).collect();
                 let aside = match level {
@@ -1431,6 +2391,35 @@ impl Builder<'_> {
         }
         self.remove_gaps();
         self.simple_operators();
+    }
+
+    /// `a.min(b)` and the like. These hold on to their sides more than anything else.
+    fn method_operators(&mut self) {
+        let placed = self.placed;
+        let methods = || (0..BINARY.len()).filter(|&index| BINARY[index].1 == Level::Method);
+        let all = (0..DEPTHS).flat_map(|depth| methods().map(move |index| placed.binary.at(binary(depth, index))));
+        let longest = methods().map(|index| self.method(BINARY[index].0, 0).len()).max();
+        self.add_gaps(&all.collect(), longest.expect("there are methods"));
+
+        let all_ends = self.all_ends(Level::Method);
+        let mut rules = Vec::new();
+        for depth in 0..DEPTHS {
+            let slot = depth * PENDING_PER_DEPTH + METHOD;
+            let ends = self.ends(depth, Level::Method);
+            let find = methods().map(|index| {
+                let codes = self.method(BINARY[index].0, slot);
+                let entries = all_ends.iter().map(|end| (end, [codes.as_slice(), &[end]].concat()));
+                let insert = self.gsub.replace("do method", entries.collect::<Vec<_>>());
+                rule![placed.binary.at(binary(depth, index)), ends].run(1, insert)
+            });
+            let find = find.collect();
+            let find = self.gsub.rules(format!("Method {depth}"), Some(ends), find);
+            let here: Set = methods().map(|index| placed.binary.at(binary(depth, index))).collect();
+            let aside = self.to("put aside", here.clone(), self.code(Code::Store(Tag::Pending(slot))));
+            rules.push(rule![here].run(0, find).run(0, aside));
+        }
+        self.pass("Method operators", None, rules);
+        self.remove_gaps();
     }
 
     /// Nothing looks for the ends of operators any more, so the simple ones can take their right sides in.
@@ -1540,10 +2529,17 @@ impl Builder<'_> {
             None,
             vec![rule![placed.macro_open].ahead([start]).run(0, delete)],
         );
-        let named = rule![lexer.names, self.token(Token::PrintNamed)]
-            .run(1, to_print)
-            .run(0, load);
-        self.pass("names in strings", None, vec![named]);
+        let first_mark = self.code(Code::PrintMark(0));
+        let marks = Set::from(first_mark..=self.code(Code::PrintMark(Mark::Close(true).index())));
+        let named = vec![
+            rule![lexer.names, self.token(Token::PrintNamed)]
+                .run(1, to_print)
+                .run(0, load),
+            rule![lexer.names, marks, self.token(Token::PrintNamed)]
+                .run(2, to_print)
+                .run(0, load),
+        ];
+        self.pass("names in strings", None, named);
         let breaks = self.code(Code::NewLine);
         self.change("line breaks", vec![(lexer.token(Token::LineBreak), vec![breaks])]);
 
@@ -1557,13 +2553,19 @@ impl Builder<'_> {
         let rules = vec![rule![targets].back([placed.macro_comma.into()]).run(0, insert)];
         self.pass("print arguments", Some(targets.clone()), rules);
 
-        let parts: Vec<Glyph> = (0..STRINGS)
-            .map(Code::PrintString)
-            .chain((0..NAMES).map(|name| Code::Load(Tag::Name(name))))
-            .chain([Code::Print, Code::NewLine])
-            .map(|code| self.code(code))
-            .collect();
-        let all_parts: Set = parts.iter().copied().collect();
+        // the ones of each kind are in a row, so adding to the first one gives the others
+        let in_a_row = |first: Code, count: usize| {
+            let first = self.code(first);
+            (first, Set::from(first..=first + count as Glyph - 1))
+        };
+        let parts = [
+            in_a_row(Code::PrintString(0), STRINGS),
+            in_a_row(Code::Load(Tag::Name(0)), NAMES),
+            in_a_row(Code::Print, 1),
+            in_a_row(Code::NewLine, 1),
+            in_a_row(Code::PrintMark(0), marks.len()),
+        ];
+        let all_parts = Set::all(parts.iter().map(|(_, set)| set));
         self.add_gaps(&all_parts, 1);
         let (start, hole, end) = (
             self.token(Token::StringStart),
@@ -1586,14 +2588,17 @@ impl Builder<'_> {
         };
         let moves: Vec<Lookup> = parts
             .iter()
-            .map(|&part| self.before("move part", &targets, part))
+            .map(|&(first, _)| self.before("move part", &targets, first))
             .collect();
         let moves: Vec<Lookup> = (1..=FORMAT_ARGUMENTS)
             .map(|arguments| {
-                let any = set![hole, end, targets];
-                let rules = parts.iter().zip(&moves).map(|(&part, &insert)| {
-                    let rest = std::iter::repeat_n(any.clone(), arguments + 2);
-                    Rule::new(std::iter::once(part.into()).chain(rest)).run(arguments + 2, insert)
+                let any = &set![hole, end, targets];
+                let rules = parts.iter().zip(&moves).flat_map(|((_, set), &insert)| {
+                    set.iter().zip(&self.cells.add).map(move |(part, &add)| {
+                        let rest = std::iter::repeat_n(any.clone(), arguments + 2);
+                        let rule = Rule::new(std::iter::once(part.into()).chain(rest));
+                        rule.run(arguments + 2, insert).run(arguments + 2, add)
+                    })
                 });
                 self.gsub.rules("move any part", Some(filter.clone()), rules.collect())
             })
@@ -1657,7 +2662,9 @@ impl Builder<'_> {
         ];
         self.pass("else", None, rules);
 
-        let mut entries = vec![(self.lexer.token(Token::If), vec![])];
+        let mut entries: Vec<_> = [Token::If, Token::Match]
+            .map(|token| (self.lexer.token(token), vec![]))
+            .into();
         for depth in 0..BLOCKS {
             let limit = Tag::Limit(depth);
             let [number, store, start, load, exit] = [
@@ -1688,6 +2695,7 @@ impl Builder<'_> {
             both(Block::Main, &[], &[]);
             both(Block::For, &[], &[Code::NextItem(depth), Code::Back(depth, false)]);
             both(Block::Bare, &[], &[]);
+            both(Block::Match, &[Code::Store(limit)], &[]);
             let start = self.code(Code::LoopStart(depth));
             entries.push((placed.repeat.at(depth * 2), vec![start]));
             entries.push((placed.repeat.at(depth * 2 + 1), vec![start]));
@@ -1704,6 +2712,7 @@ impl Builder<'_> {
             entries.push((name, vec![self.code(Code::Load(Tag::Name(index)))]));
         }
         self.change("instructions", entries);
+        self.print_arrays();
 
         let operations = Op::ALL
             .map(|op| self.code(Code::OpNumber(op)))
@@ -1716,6 +2725,69 @@ impl Builder<'_> {
 
         self.fuse_statements();
         self.fuse_loads();
+    }
+
+    /// `{:?}` for a name that is an array or a tuple by then goes through its items.
+    fn print_arrays(&mut self) {
+        let placed = self.placed;
+        let delete = self.cells.delete;
+        let mark = |mark: Mark| Code::PrintMark(mark.index());
+        let [before, print, after] =
+            [mark(Mark::QuoteBefore), Code::Print, mark(Mark::QuoteAfter)].map(|code| self.code(code));
+        let mut rules = Vec::new();
+        for name in 0..NAMES {
+            let [load, store, parameter, array, tuple] = [
+                Code::Load(Tag::Name(name)),
+                Code::Store(Tag::Name(name)),
+                Code::Parameter(name),
+                Code::NewArray(name),
+                Code::NewTuple(name),
+            ]
+            .map(|code| self.code(code));
+            let to_all = [placed.print_array, placed.print_tuple].map(|to| self.to("print all", load, to.at(name)));
+            // whatever got the name last
+            let last = vec![
+                rule![load].back([array.into()]).run(0, to_all[0]),
+                rule![load].back([tuple.into()]).run(0, to_all[1]),
+            ];
+            let last = self.gsub.rules(
+                "last with the name",
+                Some(set![load, store, parameter, array, tuple]),
+                last,
+            );
+            rules.push(rule![before, load, print, after].run(1, last));
+            rules.push(rule![load, before, print, after].run(0, last));
+        }
+        self.pass("arrays to print", None, rules);
+
+        let all = set![placed.print_array, placed.print_tuple];
+        let rules = vec![
+            rule![before, all, print, after]
+                .run(3, delete)
+                .run(2, delete)
+                .run(0, delete),
+            rule![all, before, print, after]
+                .run(3, delete)
+                .run(2, delete)
+                .run(1, delete),
+        ];
+        self.pass("only the array", None, rules);
+
+        let item = [
+            mark(Mark::QuoteBefore),
+            Code::Print,
+            mark(Mark::QuoteAfter),
+            mark(Mark::Separator),
+        ];
+        let mut entries = Vec::new();
+        for (family, is_tuple) in [(placed.print_array, false), (placed.print_tuple, true)] {
+            let [open, close] = [Mark::Open(is_tuple), Mark::Close(is_tuple)].map(|end| self.code(mark(end)));
+            for (name, glyph) in family.iter().enumerate() {
+                let items = self.each_item(name, &item);
+                entries.push((glyph, [&[open], items.as_slice(), &[close]].concat()));
+            }
+        }
+        self.change("print items", entries);
     }
 
     fn change_code(&mut self, name: &str, changes: impl IntoIterator<Item = (Code, Code)>) -> Lookup {
@@ -1850,10 +2922,15 @@ impl Builder<'_> {
                 .chain(between)
                 .chain([self.code(Code::Load(last)).into()]);
             let row: Vec<Set> = row.collect();
-            for &name in &names {
-                let to_store = self.change_code("store last part", [(Code::Store(last), name)]);
+            let to_store = self.change_code("store last part", [(Code::Store(last), names[0])]);
+            for (&name, &by_name) in names.iter().zip(&self.cells.add) {
                 let rule = Rule::new(row.iter().cloned().chain([self.code(name).into()]));
-                rules.push(rule.run(2 * parts, delete).run(2 * parts - 1, delete).run(0, to_store));
+                rules.push(
+                    rule.run(2 * parts, delete)
+                        .run(2 * parts - 1, delete)
+                        .run(0, to_store)
+                        .run(0, by_name),
+                );
             }
         }
         self.pass("fuse statements", None, rules);
@@ -1872,6 +2949,12 @@ impl Builder<'_> {
                 .collect();
             rules.push(rule![store, load].run(1, delete));
             rules.push(rule![into, var.small, load].run(2, delete));
+        }
+
+        for depth in 0..BLOCKS {
+            let [store, load] =
+                [Code::Store(Tag::Limit(depth)), Code::Load(Tag::Limit(depth))].map(|code| self.code(code));
+            rules.push(rule![store, load].run(1, delete));
         }
 
         let pairs = Op::ALL

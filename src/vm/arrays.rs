@@ -113,10 +113,8 @@ impl Builder<'_> {
                 rule![self.frames, array, head].run(2, make).run(1, forget),
                 rule![self.frames, head].run(1, make),
             ];
-            found.push((
-                self.hot(Code::NewArray(name)),
-                self.gsub.rules("make array", filter, rules),
-            ));
+            let make = self.gsub.rules("make array", filter, rules);
+            found.extend([Code::NewArray(name), Code::NewTuple(name)].map(|code| (self.hot(code), make)));
         }
         found
     }

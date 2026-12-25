@@ -30,6 +30,7 @@ pub enum Token {
     Else,
     While,
     Loop,
+    Match,
     For,
     In,
     Break,
@@ -64,6 +65,12 @@ pub enum Token {
     Range,
     RangeInclusive,
     Arrow,
+    /// Between a pattern and what happens when it fits.
+    FatArrow,
+    /// Between patterns.
+    Bar,
+    /// `_`, when it is a pattern.
+    Otherwise,
     OpenParen,
     CloseParen,
     OpenBrace,
@@ -81,18 +88,41 @@ pub enum Token {
     Hole,
     /// After a name in a format string.
     PrintNamed,
+    /// How a hole wants its value: a width comes after these.
+    PadLeft,
+    PadZeros,
+    PadNumber,
+    /// These come after the hole.
+    PadRight,
+    PadText,
+    /// Before and after a hole that shows strings in quotes.
+    QuoteBefore,
+    QuoteAfter,
     LineBreak,
     /// `.len()`, `.push`, `.swap` and `.abs()`, without the dot.
     Length,
     Push,
     Swap,
     Absolute,
+    IsEmpty,
+    Contains,
+    Sum,
+    /// `.min(x)` and the like, which are operators here.
+    Min,
+    Max,
+    Power,
+    /// What can come after the range of a `for`, or after its array.
+    Reverse,
+    StepBy,
+    Enumerate,
     /// `.iter()`, which does nothing here.
     Iterate,
-    /// Something that is not part of the language.
+    /// `::`.
+    Path,
     /// There are too many pieces of strings, or one has too many characters.
     TooLong,
     TooManyNames,
+    /// Something that is not part of the language.
     Wrong,
 }
 
@@ -106,6 +136,7 @@ pub const WORDS: [(&str, Role, Token); 40] = [
     ("else", Role::Keyword, Token::Else),
     ("while", Role::Keyword, Token::While),
     ("loop", Role::Keyword, Token::Loop),
+    ("match", Role::Keyword, Token::Match),
     ("for", Role::Keyword, Token::For),
     ("in", Role::Keyword, Token::In),
     ("break", Role::Keyword, Token::Break),
@@ -129,7 +160,6 @@ pub const WORDS: [(&str, Role, Token); 40] = [
     ("bool", Role::Kind, Token::Kind),
     ("str", Role::Kind, Token::Kind),
     // these are words so that using them is an error, and not a variable that does not exist
-    ("match", Role::Keyword, Token::Wrong),
     ("struct", Role::Keyword, Token::Wrong),
     ("enum", Role::Keyword, Token::Wrong),
     ("impl", Role::Keyword, Token::Wrong),
@@ -141,12 +171,21 @@ pub const WORDS: [(&str, Role, Token); 40] = [
 ];
 
 /// Words that only mean something after a dot. They can be names anywhere else.
-pub const METHODS: [(&str, Token); 5] = [
+pub const METHODS: [(&str, Token); 14] = [
     ("len", Token::Length),
     ("push", Token::Push),
     ("swap", Token::Swap),
     ("abs", Token::Absolute),
     ("iter", Token::Iterate),
+    ("is_empty", Token::IsEmpty),
+    ("contains", Token::Contains),
+    ("sum", Token::Sum),
+    ("min", Token::Min),
+    ("max", Token::Max),
+    ("pow", Token::Power),
+    ("rev", Token::Reverse),
+    ("step_by", Token::StepBy),
+    ("enumerate", Token::Enumerate),
 ];
 
 /// Longer ones come before the ones they start with.
@@ -165,8 +204,8 @@ pub const SYMBOLS: [(&str, Token); 42] = [
     ("/=", Token::DivAssign),
     ("%=", Token::RemAssign),
     ("->", Token::Arrow),
-    ("=>", Token::Wrong),
-    ("::", Token::Wrong),
+    ("=>", Token::FatArrow),
+    ("::", Token::Path),
     ("+", Token::Add),
     ("-", Token::Sub),
     ("*", Token::Mul),
@@ -187,7 +226,7 @@ pub const SYMBOLS: [(&str, Token); 42] = [
     (";", Token::Semicolon),
     (":", Token::Colon),
     (".", Token::Dot),
-    ("|", Token::Wrong),
+    ("|", Token::Bar),
     ("^", Token::Wrong),
     ("#", Token::Wrong),
     ("@", Token::Wrong),
@@ -206,6 +245,11 @@ pub struct Lexer {
     pub pieces: Family,
     /// The same parts, where the tokens are.
     pub piece_tokens: Family,
+    /// The first string that is the same as one before the end of it.
+    same: Family,
+    pub same_tokens: Family,
+    /// The start of a string that is a value, while it gets its hash.
+    valued: Family,
     /// Says that the program ran out of fuel, unless it gets to its end and takes this away.
     pub out_of_fuel: Glyph,
     /// Comes before the first token.
@@ -250,6 +294,13 @@ fn letter_hash(letter: char, from_end: usize) -> [usize; 2] {
     })
 }
 
+/// A way to say how wide a hole is.
+struct Width {
+    /// `<`, `>`, or `0` for zeros instead of spaces.
+    flag: Option<char>,
+    before: Vec<Set>,
+}
+
 struct Builder<'a> {
     gsub: &'a mut Gsub,
     cells: &'a Cells,
@@ -263,6 +314,8 @@ impl Lexer {
         let [raw, tokens] = cargo.tokens();
         let names = glyphs.marks("name", NAMES);
         let piece_tokens = glyphs.marks("piece token", STRINGS);
+        let same = glyphs.marks("same string", STRINGS);
+        let same_tokens = glyphs.marks("same string token", STRINGS);
         let hash = glyphs.marks("hash", 2000);
         let check = glyphs.marks("second hash", 2000);
         let known = Known {
@@ -277,8 +330,10 @@ impl Lexer {
         };
         let addable = set![
             cargo.addable(),
+            same,
             names,
             piece_tokens,
+            same_tokens,
             hash.range(0..1000),
             check.range(0..1000),
             known.hash,
@@ -291,6 +346,9 @@ impl Lexer {
             names,
             pieces: glyphs.marks("piece", STRINGS),
             piece_tokens,
+            same,
+            same_tokens,
+            valued: glyphs.marks("string that is a value", STRINGS),
             out_of_fuel: glyphs.mark("out of fuel"),
             entry,
             gap: glyphs.mark("gap"),
@@ -314,6 +372,7 @@ impl Lexer {
         builder.names();
         builder.symbols();
         builder.strings();
+        builder.same_strings();
         builder.kinds();
         builder.pack();
         builder.gather();
@@ -333,6 +392,11 @@ impl Lexer {
             known.count
         ];
         set![parts, self.cargo.known_letters(), known.fresh[0], known.fresh[1]]
+    }
+
+    /// How many names there are, which comes after the end.
+    pub fn name_counts(&self) -> Family {
+        self.known.count
     }
 
     pub fn token(&self, token: Token) -> Glyph {
@@ -386,6 +450,7 @@ impl Builder<'_> {
         let close = single('"', text.quote_close);
         let hole_end = single('}', text.hole_end);
         let named_hole_end = single('}', text.named_hole_end);
+        let wide_hole_end = single('}', text.wide_hole_end);
         let bad_hole_end = single('}', text.bad_hole_end);
         let new_line = single('n', text.new_line);
         let comment_end = single('/', text.block_comment_end);
@@ -399,6 +464,7 @@ impl Builder<'_> {
             text.all(Role::Text),
             text.hole_end,
             text.named_hole_end,
+            text.wide_hole_end,
             text.bad_hole_end,
             text.new_line
         ];
@@ -406,7 +472,7 @@ impl Builder<'_> {
         let line_comment = text.all(Role::LineComment);
         let star: Set = text.glyph(Role::BlockComment, '*').into();
 
-        let rules = vec![
+        let mut rules = vec![
             rule![one('/')].back([star]).run(0, comment_end),
             rule![any]
                 .back([text.all(Role::BlockComment)])
@@ -416,12 +482,13 @@ impl Builder<'_> {
             rule![any]
                 .back([set![escape('\\'), escape('{'), escape('}')]])
                 .run(0, to(Role::Text)),
-            rule![one('}')].back([hole_start.clone()]).run(0, hole_end),
             rule![one('}')]
-                .back([question.clone(), colon.clone(), hole_start])
+                .back([question.clone(), colon.clone(), hole_start.clone()])
                 .run(0, hole_end),
             rule![one('}')].back([word.clone()]).run(0, named_hole_end),
-            rule![one('}')].back([question, colon, word]).run(0, named_hole_end),
+            rule![one('}')]
+                .back([question, colon, word.clone()])
+                .run(0, named_hole_end),
             rule![one('}')].back([hole.clone()]).run(0, bad_hole_end),
             rule![any].back([hole]).run(0, to(Role::Hole)),
             rule![one('"')].back([string.clone()]).run(0, close),
@@ -437,7 +504,32 @@ impl Builder<'_> {
             rule![one('/')].ahead([one('/')]).run(0, to(Role::LineComment)),
             rule![one('/')].ahead([one('*')]).run(0, to(Role::BlockComment)),
         ];
+        let widths = self.widths().into_iter().map(|width| {
+            let end = set![hole_start, word];
+            rule![one('}')]
+                .back(width.before.into_iter().chain([end]))
+                .run(0, wide_hole_end)
+        });
+        let first = widths.chain([rule![one('}')].back([hole_start.clone()]).run(0, hole_end)]);
+        rules.splice(0..0, first);
         self.pass("roles", None, rules);
+    }
+
+    /// Every way to say how wide a hole is, with what comes before its end, from the end.
+    fn widths(&self) -> Vec<Width> {
+        let text = self.text;
+        let one = |character| Set::from(text.glyph(Role::Hole, character));
+        let digits = text.digits(Role::Hole);
+        let above_zero = digits.minus(&one('0'));
+        let mut widths = Vec::new();
+        for flag in [Some('<'), Some('>'), Some('0'), None] {
+            for count in 1..=2 {
+                let digits = std::iter::repeat_n(digits.clone(), count - 1).chain([above_zero.clone()]);
+                let before = digits.chain(flag.map(one)).chain([one(':')]).collect();
+                widths.push(Width { flag, before });
+            }
+        }
+        widths
     }
 
     /// Makes the line shorter, because every pass goes over all of it. How much fuel there is was decided before this.
@@ -507,10 +599,22 @@ impl Builder<'_> {
         let inside = set![text.word(Role::Plain)];
         let outside = self.anything_but(&inside);
         let (yes, no) = (self.cells.out.special(TRUE), self.cells.out.special(FALSE));
-        let mut words: Vec<(&str, Role, Vec<Glyph>)> = WORDS
-            .iter()
-            .map(|(word, role, token)| (*word, *role, vec![self.lexer.raw(*token)]))
-            .collect();
+        let gap = self.lexer.gap;
+        let [low, middle, upper] = self.cells.out.groups;
+        let constant = |name, top: usize, rest: [usize; 3]| {
+            let top = self.cells.out.top.at(top);
+            let rest = [upper.at(rest[0]), gap, middle.at(rest[1]), gap, low.at(rest[2])];
+            (name, Role::Kind, [&[top, gap], rest.as_slice()].concat())
+        };
+        let mut words: Vec<(&str, Role, Vec<Glyph>)> = vec![
+            constant("i32::MAX", TOP_ZERO + 2, [147, 483, 647]),
+            constant("i32::MIN", TOP_ZERO - 3, [852, 516, 352]),
+        ];
+        words.extend(
+            WORDS
+                .iter()
+                .map(|(word, role, token)| (*word, *role, vec![self.lexer.raw(*token)])),
+        );
         words.push(("true", Role::Number, vec![yes]));
         words.push(("false", Role::Number, vec![no]));
         words.push(("vec!", Role::Call, vec![self.lexer.raw(Token::Vector)]));
@@ -697,7 +801,18 @@ impl Builder<'_> {
         });
         let letter = self.gsub.replace("short name", letter);
         // trying more letters than a name has takes longer than everything else about it
-        let mut rules = vec![rule![word].ahead([word.clone()])];
+        // a width is not a name
+        let digit = text.digits(Role::Hole);
+        let before_width = text.some(Role::Hole, |character| ":<>".contains(character));
+        let mut rules: Vec<Rule> = (1..=3)
+            .rev()
+            .map(|count| {
+                Rule::new(vec![digit.clone(); count])
+                    .back([before_width.clone()])
+                    .consume()
+            })
+            .collect();
+        rules.push(rule![word].ahead([word.clone()]));
         for letters in (1..=NAME_LETTERS).rev() {
             if letters == 1 {
                 rules.push(rule![short].run(0, letter));
@@ -747,7 +862,7 @@ impl Builder<'_> {
             .map(|&(glyph, token)| (glyph, [glyph, lexer.raw(token), lexer.gap]))
             .collect();
         let marks = self.gsub.replace("string marks", entries);
-        self.gsub.pass(marks);
+        self.holes(marks);
 
         // escapes do not print, but the character after them does
         let inside = text.all(Role::Text);
@@ -785,6 +900,223 @@ impl Builder<'_> {
         let last = rule![first].back([pieces.at(STRINGS - 1).into()]).run(0, refuse);
         let rules = rules.chain([last]).collect();
         self.pass("number pieces", Some(pieces.into()), rules);
+    }
+
+    /// Holes that say how wide they are, or that show strings in quotes.
+    /// The others only get their token.
+    fn holes(&mut self, token: Lookup) {
+        let text = self.text;
+        let gap = self.lexer.gap;
+        let question = Set::from(text.glyph(Role::Hole, '?'));
+        let start = Set::from(text.glyph(Role::Hole, '{'));
+        // names already have tokens after them, so holes with one are the ones that are left
+        let ends = [
+            (text.hole_end, Token::Hole, Some(start)),
+            (text.named_hole_end, Token::PrintNamed, None),
+        ];
+        let [ones, tens] = [0, 1].map(|place| self.width_digit(place));
+
+        let mut rules = Vec::new();
+        for (end, hole, start) in ends {
+            let quoted = [Token::QuoteBefore, hole, Token::QuoteAfter].map(|token| [self.lexer.raw(token), gap]);
+            let quoted = self.insert_after("hole with quotes", end, end, quoted.as_flattened());
+            rules.push(rule![end].back([question.clone()]).run(0, quoted));
+
+            for Width { flag, before } in self.widths() {
+                let (first, last) = match flag {
+                    Some('<') => (None, Some(Token::PadRight)),
+                    Some('0') => (Some(Token::PadZeros), None),
+                    Some(_) => (Some(Token::PadLeft), None),
+                    // text starts at the left, and numbers end at the right
+                    None => (Some(Token::PadNumber), Some(Token::PadText)),
+                };
+                let pad = |token| [self.lexer.raw(token), gap, self.cells.out.small.at(0), gap];
+                let row = first.into_iter().flat_map(pad).chain([self.lexer.raw(hole), gap]);
+                let row: Vec<Glyph> = row.chain(last.into_iter().flat_map(pad)).collect();
+                let insert = self.insert_after("hole with a width", text.wide_hole_end, text.wide_hole_end, &row);
+                let has_tens = before.len() > 2 + usize::from(flag.is_some());
+                let before = before.into_iter().chain(start.clone());
+                rules.push(
+                    rule![text.wide_hole_end]
+                        .back(before)
+                        .run(0, insert)
+                        .run(0, ones)
+                        .run_all(0, has_tens.then_some(tens)),
+                );
+            }
+        }
+        let others = [
+            text.quote_open,
+            text.quote_close,
+            text.hole_end,
+            text.named_hole_end,
+            text.bad_hole_end,
+            text.new_line,
+        ];
+        rules.push(rule![others.into_iter().collect::<Set>()].run(0, token));
+        self.pass("holes", None, rules);
+    }
+
+    /// Adds a digit of a width to the numbers after the end of its hole. There is one on each side of the hole, or both.
+    fn width_digit(&mut self, place: usize) -> Lookup {
+        let (text, gap) = (self.text, Set::from(self.lexer.gap));
+        let small = Set::from(self.cells.out.small);
+        let token = Set::from(self.lexer.raw);
+        let digits = text.digits(Role::Hole);
+        let end = Set::from(text.wide_hole_end);
+        let before = [end, token.clone(), gap.clone(), small.clone()];
+        let after = [gap.clone(), token.clone(), gap.clone(), small];
+        let both = [before.as_slice(), &[gap.clone(), token], &after].concat();
+        let after = [&before[..2], &after].concat();
+        let layouts = [(both, vec![3, 9]), (before.to_vec(), vec![3]), (after, vec![5])];
+
+        let mut rules = Vec::new();
+        for (row, places) in layouts {
+            for value in 1..10 {
+                let digit = text.glyph(Role::Hole, char::from_digit(value, 10).expect("one digit"));
+                let before = std::iter::repeat_n(digits.clone(), place).chain([digit.into()]);
+                let add = self.cells.add[value as usize * 10_usize.pow(place as u32)];
+                let rule = Rule::new(row.iter().cloned()).back(before);
+                rules.push(places.iter().fold(rule, |rule, &position| rule.run(position, add)));
+            }
+        }
+        self.gsub.rules(format!("digit {place} of width"), None, rules)
+    }
+
+    /// Strings that are the same have to be equal, so each one that is a value finds the first one like it.
+    fn same_strings(&mut self) {
+        let Lexer {
+            pieces,
+            same,
+            valued,
+            hash,
+            check,
+            known,
+            ..
+        } = self.lexer;
+        let raw = |token| Set::from(self.lexer.raw(token));
+        let delete = self.cells.delete;
+
+        // the hashes go before the end of the string, with a place for the number of another one, and its own number
+        let to_valued = self
+            .gsub
+            .shift("string is a value", vec![(pieces.into(), pieces.distance_to(valued))]);
+        let string_end = self.lexer.raw(Token::StringEnd);
+        let mut rules = vec![
+            rule![raw(Token::StringStart)]
+                .back([raw(Token::OpenParen), set![raw(Token::PrintLine), raw(Token::Print)]]),
+        ];
+        let parts = [
+            hash.at(0),
+            check.at(0),
+            known.name.at(0),
+            same.at(0),
+            self.lexer.gap,
+            string_end,
+        ];
+        let space = self.gsub.replace("space for hash of string", [(string_end, parts)]);
+        let number = valued.iter().enumerate();
+        let number = number.map(|(number, string)| rule![string, same.at(0)].run(1, self.cells.add[number]));
+        let number = number.collect();
+        let number = self
+            .gsub
+            .rules("own number of string", Some(set![valued, same]), number);
+        rules.push(
+            rule![raw(Token::StringStart), pieces, string_end]
+                .run(2, space)
+                .run(1, to_valued)
+                .run(1, number),
+        );
+        let visible = self.not_text();
+        self.pass("strings that are values", Some(visible), rules);
+
+        let add_character = self.hash_character();
+        let settle = vec![
+            (hash.range(0..1000), hash.distance_to(known.hash)),
+            (check.range(0..1000), check.distance_to(known.check)),
+        ];
+        let settle = self.gsub.shift("settle hash", settle);
+        let settle = vec![rule![valued, hash, check].run(2, settle).run(1, settle)];
+        let settle = self.gsub.rules("settle hashes", Some(set![hash, check]), settle);
+        let to_piece = self
+            .gsub
+            .shift("string has a hash", vec![(valued.into(), valued.distance_to(pieces))]);
+        let inside = set![self.text.all(Role::Text), self.text.all(Role::Escape)];
+        let rules = (1..=LONGEST).rev().map(|length| {
+            let row = std::iter::once(valued.into()).chain(std::iter::repeat_n(inside.clone(), length));
+            let rule = (1..=length).fold(Rule::new(row), |rule, position| rule.run(position, add_character));
+            rule.run(0, settle).run(0, to_piece)
+        });
+        let rules = rules.collect();
+        self.pass("hashes of strings", None, rules);
+
+        // each one gives its number to the next one that is the same, and that goes on
+        let [find, compare] = self.finders();
+        let unsettle = vec![
+            (known.hash.into(), known.hash.distance_to(hash)),
+            (known.check.into(), known.check.distance_to(check)),
+        ];
+        let unsettle = self.gsub.shift("look for hash", unsettle);
+        let hide = vec![(known.candidate.into(), known.candidate.distance_to(known.check))];
+        let hide = self.gsub.shift("hide candidate", hide);
+        let clear = vec![
+            rule![same, known.candidate, known.candidate].run(1, hide).run(2, hide),
+            rule![same, known.candidate].run(1, hide),
+        ];
+        let clear = self
+            .gsub
+            .rules("clear candidates", Some(set![known.candidate, known.count]), clear);
+        let to_same = self
+            .gsub
+            .replace("number of string", [(known.found.at(0), [same.at(0)])]);
+        let give = same
+            .iter()
+            .enumerate()
+            .map(|(number, glyph)| rule![glyph, known.found].run(1, to_same).run(1, self.cells.add[number]));
+        let give = give.collect();
+        let give = self
+            .gsub
+            .rules("give number", Some(set![known.found, known.count]), give);
+        let row = |other: Set| rule![known.hash, known.check, other, same];
+        let search = |rule: Rule, number: usize| {
+            rule.run(0, unsettle)
+                .run(1, unsettle)
+                .run(0, find)
+                .run(1, compare)
+                .run(number, clear)
+                .run(number, give)
+        };
+        let end = |rule: Rule| rule.run(1, delete).run(0, delete);
+        let rules = vec![
+            end(search(row(known.name.into()), 3).run(3, delete).run(2, delete)),
+            end(search(row(same.into()), 2).run(3, delete)),
+        ];
+        self.pass("same strings", None, rules);
+    }
+
+    /// Works a character of a string into the hashes after it.
+    fn hash_character(&mut self) -> Lookup {
+        let Lexer { hash, check, .. } = self.lexer;
+        let [scale_hash, scale_check] = [(hash, 389), (check, 571)].map(|(family, factor)| {
+            let scaled = (0..1000).map(|value| (family.at(value), [family.at(value * factor % 1000)]));
+            self.gsub.replace("scale hash", scaled.collect::<Vec<_>>())
+        });
+        let wrap = vec![(set![hash.range(1000..2000), check.range(1000..2000)], -1000)];
+        let wrap = self.gsub.shift("wrap hash", wrap);
+
+        let characters = self.text.family(Role::Text);
+        let rules = characters.iter().enumerate().map(|(index, character)| {
+            let value = index + 1;
+            rule![character, hash, check]
+                .run(1, scale_hash)
+                .run(1, self.cells.add[value])
+                .run(1, wrap)
+                .run(2, scale_check)
+                .run(2, self.cells.add[value * 7 % 1000])
+                .run(2, wrap)
+        });
+        let rules = rules.collect();
+        self.gsub.rules("hash character", Some(set![hash, check]), rules)
     }
 
     /// Takes away types, which nothing needs.
@@ -825,6 +1157,20 @@ impl Builder<'_> {
                 }
             }
         }
+        // `sum::<i32>`
+        let kind_of_sum = rule![one(Token::Sum), one(Token::Path), one(Token::Lt), kind, one(Token::Gt)];
+        rules.push(
+            (1..5)
+                .rev()
+                .fold(kind_of_sum, |rule, position| rule.run(position, self.cells.delete)),
+        );
+
+        let ignored = self.lexer.cargo.letter('_');
+        let otherwise = self
+            .gsub
+            .replace("any pattern", [(ignored, [self.lexer.raw(Token::Otherwise)])]);
+        let after = [Token::FatArrow, Token::If].map(|token| self.lexer.raw(token));
+        rules.push(rule![ignored].ahead([Set::from_iter(after)]).run(0, otherwise));
         self.pass("types", Some(self.not_text()), rules);
     }
 
@@ -837,6 +1183,7 @@ impl Builder<'_> {
             lexer.hash,
             lexer.check,
             lexer.pieces,
+            lexer.same,
             lexer.end
         ]
     }
@@ -857,6 +1204,8 @@ impl Builder<'_> {
         let Lexer {
             pieces,
             piece_tokens,
+            same,
+            same_tokens,
             end: end_glyph,
             ..
         } = self.lexer;
@@ -881,6 +1230,7 @@ impl Builder<'_> {
         };
         let mut copies = vec![
             haul("haul piece", pieces, piece_tokens.at(0), pieces.len()),
+            haul("haul same string", same, same_tokens.at(0), same.len()),
             haul("haul number", out.small, var.small.at(0), 1000),
         ];
 
@@ -950,19 +1300,10 @@ impl Builder<'_> {
         self.gsub.pass(colour);
     }
 
-    /// Finds out which name the hashes after the end are for, and puts it before the end.
-    fn resolve(&mut self) -> Lookup {
-        let Lexer {
-            names,
-            end,
-            hash,
-            check,
-            known,
-            ..
-        } = self.lexer;
-        let delete = self.cells.delete;
-        let sum = self.cells.sum;
-        let add = self.cells.add_to_next(self.gsub, "add hash", sum, Amount::Value);
+    /// Lookups that look to the right for a hash that is the same, and then for a second one. That gives the name after
+    /// those two as found.
+    fn finders(&mut self) -> [Lookup; 2] {
+        let Lexer { hash, check, known, .. } = self.lexer;
         let show = self.gsub.shift(
             "show candidate",
             vec![(known.check.into(), known.check.distance_to(known.candidate))],
@@ -970,11 +1311,6 @@ impl Builder<'_> {
         let show = self
             .gsub
             .rules("candidate", None, vec![rule![known.hash, known.check].run(1, show)]);
-        let hide = self.gsub.shift(
-            "hide candidate",
-            vec![(known.candidate.into(), known.candidate.distance_to(known.check))],
-        );
-
         // one lookup for each group, so that it sees next to nothing else
         let groups: Vec<Rule> = (0..GROUPS)
             .map(|group| {
@@ -1017,6 +1353,29 @@ impl Builder<'_> {
         let compare = self
             .gsub
             .rules("compare second hash", Some(set![known.candidate, known.count]), compare);
+
+        [find, compare]
+    }
+
+    /// Finds out which name the hashes after the end are for, and puts it before the end.
+    fn resolve(&mut self) -> Lookup {
+        let Lexer {
+            names,
+            end,
+            hash,
+            check,
+            known,
+            ..
+        } = self.lexer;
+        let delete = self.cells.delete;
+        let sum = self.cells.sum;
+        let add = self.cells.add_to_next(self.gsub, "add hash", sum, Amount::Value);
+        let hide = self.gsub.shift(
+            "hide candidate",
+            vec![(known.candidate.into(), known.candidate.distance_to(known.check))],
+        );
+
+        let [find, compare] = self.finders();
 
         // a name that is not in the table yet
         let [fresh_hash, fresh_check] = known.fresh;
@@ -1174,6 +1533,8 @@ mod tests {
                             (Token::StringEnd, ">"),
                             (Token::Hole, "_"),
                             (Token::PrintNamed, "^"),
+                            (Token::QuoteBefore, "q"),
+                            (Token::QuoteAfter, "q"),
                             (Token::LineBreak, "/n"),
                             (Token::Wrong, "wrong"),
                         ];
@@ -1201,7 +1562,7 @@ mod tests {
         assert_eq!(tokens("a b ab ba a ab b ba  // a b"), "$0 $1 $2 $3 $0 $2 $1 $3");
         assert_eq!(
             tokens(r#"println!("a{{b}} {} c{x}\n{y:?}\"", x/* no "x" */)"#),
-            "println! ( < '0 _ '1 $0 ^ /n $1 ^ '2 > , $0 )"
+            "println! ( < '0 _ '1 $0 ^ /n $1 q ^ q '2 > , $0 )"
         );
         assert_eq!(
             tokens("7 42 999 1000 1_234_567 2147483647 2147483648 0u8 true 1.5"),
