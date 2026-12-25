@@ -144,7 +144,7 @@ async function check(browser, address, path) {
 
   if (LONG_GAMES[path]) {
     await programs[0].evaluate((element, game) => {
-      element.textContent = element.textContent.trimEnd().replace(/\[[^\]]*\]/, `[${game.join(', ')}]`).padEnd(15900);
+      element.textContent = element.textContent.trimEnd().replace(/(turns =|in) \[[^\]]*\]/, `$1 [${game.join(', ')}]`).padEnd(15900);
     }, LONG_GAMES[path]);
     const longPicture = await findBlanks(page, programs, errors, `${path} after a long game`);
 

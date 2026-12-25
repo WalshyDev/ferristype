@@ -40,11 +40,12 @@ Colours come from the font's palettes: the first is for light backgrounds, and `
 ## The language
 
 - `let`, `mut`, assignments such as `+=`, and tuples in `let` and assignments: `(a, b) = (b, a + b);`
-- `if` and `else`, `while`, `loop`, `for`, `break` and `continue`; `if` and `loop` can have a value
-- `+ - * / %`, comparisons, `&&`, `||`, `!` and `.abs()`
+- `match` on integers, booleans and strings, with `|`, ranges, `_` and `if`
+- `if` and `else`, `while`, `loop`, `for` with ranges and `step_by`, `break` and `continue`; `if` and `loop` can have a value
+- `+ - * / %`, comparisons, `&&`, `||`, `!`, `.abs()`, `.pow()`, `.min()` and `.max()`
 - functions, which can call themselves, with `return` or a last expression
-- arrays, `vec![]`, `Vec::new()` and `[value; count]`, with `[index]`, `len`, `push`, `swap` and `iter`
-- strings as values, and `println!` and `print!` with `{}`, `{name}` and `{:?}`
+- arrays, `vec![]`, `Vec::new()` and `[value; count]`, with `[index]`, `len`, `is_empty`, `push`, `swap`, `contains`, `iter`, `enumerate` and `sum`
+- strings as values, and `println!` and `print!` with `{}`, `{name}`, `{:?}`, and widths such as `{:>4}`, `{:<4}` and `{:04}`
 - comments
 
 Panics and a few compile errors say what `rustc` says:
@@ -55,10 +56,12 @@ let big = 2147483647; println!("so far so good"); println!("{}", big + 1);
 
 ### What is different from real Rust
 
-- There is no `match`, and there are no structs, enums, traits, closures or floats.
+- There are no structs, enums, traits, closures or floats.
 - Every integer type behaves as `i32`. Types are read and then ignored, and nothing is borrow checked.
 - A loop over an array sees changes made to the array on the way. In real Rust it goes over a copy.
-- A condition cannot have a block in it, and arrays cannot be passed to functions or printed whole.
+- A condition cannot have a block in it, and arrays cannot be passed to functions. `{:?}` prints an array that has a name.
+- When `.pow()` overflows, the panic says `multiply` and not `exponentiate`.
+- A name that is declared again in an inner block takes room for another name, and that works one block deep. Names that come early in a program find that room first.
 - There is room for 16 names, 24 pieces of text of up to 62 characters, 128 items in an array, 9 blocks and 6 parentheses inside each other, and 510 lines of output. A program can go around loops about 25,000 times, and print about 1,500 times.
 
 ## Fuel
@@ -72,14 +75,14 @@ The programs are the ones Moonotype measures itself with, in both languages. Fue
 | Program | Ferristype fuel | Ferristype time | Moonotype fuel | Moonotype time |
 | --- | --- | --- | --- | --- |
 | squares of 1 to 5 | 3 | 0.09 ms | 7 | 0.21 ms |
-| FizzBuzz to 15 | 16 | 0.31 ms | 21 | 0.42 ms |
+| FizzBuzz to 15 | 17 | 0.31 ms | 21 | 0.42 ms |
 | Fibonacci below 1,000 | 9 | 0.26 ms | 14 | 0.43 ms |
 | primes up to 20 | 26 | 0.52 ms | 53 | 1.25 ms |
 | factorial of 10, recursive | 13 | 0.24 ms | 19 | 0.48 ms |
 | sorting 5 numbers | 23 | 0.40 ms | 32 | 0.69 ms |
 | Collatz steps from 27 (111 of them) | 46 | 1.07 ms | 63 | 1.72 ms |
 
-Ferristype is also the smaller download: 398 KiB, where Moonotype is 499 KiB.
+Ferristype is also the smaller download: 437 KiB, where Moonotype is 499 KiB.
 
 ## How it works
 

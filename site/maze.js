@@ -29,7 +29,7 @@ function countSteps() {
 function draw() {
   /** A move is its kind and then two digits of steps. */
   const written = moves.map((move) => move.kind * 100 + move.steps).join(', ');
-  const code = program.replace(/moves = \[[^\]]*\]/, `moves = [${written}]`);
+  const code = program.replace(/in \[\d[^\]]*\]/, `in [${written}]`);
 
   view.textContent = code.padEnd(SHORTEST_LINE + countSteps() * LINE_PER_STEP + moves.length * LINE_PER_MOVE);
 }

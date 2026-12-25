@@ -15,8 +15,9 @@ use crate::machine::SWEEPS;
 use crate::otl::{Attachment, Gsub, Lookup, Rule};
 use crate::set::{Glyph, Set};
 use crate::text::{FUEL_BLOCK, Role, Text};
-use crate::vm::{MAX_LINES, Vm};
+use crate::vm::{MAX_LINES, Mark, Vm, WIDEST_PAD};
 use crate::{rule, set};
+use std::collections::BTreeMap;
 
 /// The longest part of a string that can be printed.
 pub const LONGEST: usize = 62;
@@ -133,7 +134,13 @@ impl Output {
         builder.values();
         builder.start_of_text();
 
-        let addable = set![builder.blocks, builder.rest, builder.far_left];
+        let addable = set![
+            builder.blocks,
+            builder.rest,
+            builder.far_left,
+            builder.lengths,
+            builder.lexer.pieces
+        ];
         Self {
             addable,
             ..builder.output
@@ -214,7 +221,14 @@ impl Builder<'_> {
             self.output.line,
         ];
         let kept: Set = kept.into_iter().collect();
-        let kept = set![kept, panics, lines, self.lexer.pieces, self.cells.out.all()];
+        let kept = set![
+            kept,
+            self.vm.marks,
+            panics,
+            lines,
+            self.lexer.pieces,
+            self.cells.out.all()
+        ];
         let gone = machine.minus(&kept);
         self.change("clean up", gone.iter().map(|glyph| (glyph, vec![])).collect());
     }
@@ -315,7 +329,8 @@ impl Builder<'_> {
         let (references, pieces) = (self.references(), self.lexer.pieces);
         let (sized, lengths) = (self.sized, self.lengths);
         let mut entries = Vec::new();
-        let mut to_length = Vec::new();
+        let measured = pieces.iter().map(|piece| (piece, [lengths.at(0)]));
+        let to_length = self.gsub.replace("measured", measured.collect::<Vec<_>>());
         for length in 1..=LONGEST {
             let first = sized.at(length * STRINGS);
             let distance = i32::from(first) - i32::from(references.at(0));
@@ -326,19 +341,10 @@ impl Builder<'_> {
                 false,
                 size,
             ));
-            let measured = pieces.iter().map(|piece| (piece, [lengths.at(length)]));
-            to_length.push(self.gsub.replace("measured", measured.collect::<Vec<_>>()));
         }
         let give = self.at_references("sizes", references, &entries);
-        let back: Vec<Lookup> = pieces
-            .iter()
-            .map(|piece| {
-                self.gsub.replace(
-                    "not measured",
-                    lengths.iter().map(|glyph| (glyph, [piece])).collect::<Vec<_>>(),
-                )
-            })
-            .collect();
+        let back = lengths.iter().map(|glyph| (glyph, [pieces.at(0)]));
+        let back = self.gsub.replace("not measured", back.collect::<Vec<_>>());
 
         let inside = set![self.text.all(Role::Text), self.text.all(Role::Escape)];
         let mut rules = Vec::new();
@@ -346,13 +352,16 @@ impl Builder<'_> {
             for (string, piece) in pieces.iter().enumerate() {
                 let row = std::iter::once(piece.into()).chain(std::iter::repeat_n(inside.clone(), length));
                 let rule = Rule::new(row)
-                    .run(0, to_length[length - 1])
+                    .run(0, to_length)
+                    .run(0, self.cells.add[length])
                     .run(0, give[string])
-                    .run(0, back[string]);
+                    .run(0, back)
+                    .run(0, self.cells.add[string]);
                 rules.push(rule);
             }
         }
         self.pass("measure strings", None, rules);
+        self.marks();
 
         let mut slots = Vec::new();
         for length in 1..=LONGEST {
@@ -362,6 +371,129 @@ impl Builder<'_> {
             }
         }
         self.change("slots", slots);
+    }
+
+    /// The glyph for a character of the output.
+    fn character(&self, character: char) -> Glyph {
+        let index = self.text.list().iter().position(|&other| other == character);
+        self.hidden.at(index.expect("a character that can be printed"))
+    }
+
+    /// Every way a number can look, and how many digits that is.
+    fn numbers_by_length(&self) -> Vec<(Vec<Set>, usize)> {
+        let out = self.cells.out;
+        let [low, middle, upper] = out.groups;
+        let small = [(0..10, 1), (10..100, 2), (100..1000, 3)];
+        let digits = [(1..10, 1), (10..100, 2), (100..1000, 3)];
+        let small = small.map(|(values, length)| (vec![out.small.range(values)], length));
+        let zero = Set::from(out.top.at(TOP_ZERO));
+        let with_middle = digits.clone().map(|(values, length)| {
+            let row = [zero.clone(), upper.at(0).into(), middle.range(values), low.into()];
+            (row.to_vec(), length + 3)
+        });
+        let with_upper = digits.map(|(values, length)| {
+            let row = [zero.clone(), upper.range(values), middle.into(), low.into()];
+            (row.to_vec(), length + 6)
+        });
+        let above_zero = out.top.range(TOP_ZERO + 1..out.top.len());
+        let longest = (vec![above_zero, upper.into(), middle.into(), low.into()], 10);
+
+        small
+            .into_iter()
+            .chain(with_middle)
+            .chain(with_upper)
+            .chain([longest])
+            .collect()
+    }
+
+    /// Strings and other values that are not numbers, by how many characters they have.
+    fn texts_by_length(&self) -> Vec<(Set, usize)> {
+        let out = self.cells.out;
+        (1..WIDEST_PAD)
+            .map(|length| {
+                let sized = self.sized.range(length * STRINGS..(length + 1) * STRINGS);
+                let words = [(TRUE, 4), (FALSE, 5), (UNIT, 2)].into_iter();
+                let words = words.filter(|&(_, other)| other == length);
+                let words: Set = words.map(|(special, _)| out.special(special)).collect();
+                (set![sized, words], length)
+            })
+            .collect()
+    }
+
+    /// Puts spaces, zeros and quotes around values, now that it is known how long each string is.
+    fn marks(&mut self) {
+        let marks = self.vm.marks;
+        let minus = self.vm.minus;
+        let mark = |mark: Mark| Set::from(marks.at(mark.index()));
+        let [space, zero, quote] = [' ', '0', '"'].map(|character| self.character(character));
+        let spaces: Vec<Lookup> = (0..WIDEST_PAD)
+            .map(|count| {
+                let entries = marks.iter().map(|mark| (mark, vec![space; count]));
+                self.gsub.replace("spaces", entries.collect::<Vec<_>>())
+            })
+            .collect();
+        let zeros: Vec<Lookup> = (0..WIDEST_PAD)
+            .map(|count| {
+                let entries = marks.iter().map(|mark| (mark, vec![zero; count]));
+                let minus = (minus, [vec![minus], vec![zero; count]].concat());
+                self.gsub.replace("zeros", entries.chain([minus]).collect::<Vec<_>>())
+            })
+            .collect();
+        let numbers = self.numbers_by_length();
+        let texts = self.texts_by_length();
+        let to_quote = self.gsub.replace(
+            "quote",
+            [Mark::QuoteBefore, Mark::QuoteAfter].map(|mark| (marks.at(mark.index()), [quote])),
+        );
+
+        let mut rules = Vec::new();
+        for missing in 0..WIDEST_PAD {
+            let wide = |kinds: &[fn(usize) -> Mark], length: usize| -> Option<Set> {
+                let width = length + missing;
+                (width <= WIDEST_PAD).then(|| kinds.iter().map(|kind| marks.at(kind(width).index())).collect())
+            };
+            for (number, length) in &numbers {
+                let from_end = || number.iter().rev().cloned();
+                if let Some(before) = wide(&[Mark::PadLeft, Mark::PadNumber], length + 1) {
+                    let row = [before, minus.into()].into_iter().chain(number.iter().cloned());
+                    rules.push(Rule::new(row).run(0, spaces[missing]));
+                }
+                if let Some(before) = wide(&[Mark::PadZeros], length + 1) {
+                    let row = [before, minus.into()].into_iter().chain(number.iter().cloned());
+                    rules.push(Rule::new(row).run(1, zeros[missing]));
+                }
+                if let Some(after) = wide(&[Mark::PadRight], length + 1) {
+                    let before = from_end().chain([minus.into()]);
+                    rules.push(rule![after].back(before).run(0, spaces[missing]));
+                }
+                if let Some(before) = wide(&[Mark::PadLeft, Mark::PadNumber], *length) {
+                    let row = std::iter::once(before).chain(number.iter().cloned());
+                    rules.push(Rule::new(row).run(0, spaces[missing]));
+                }
+                if let Some(before) = wide(&[Mark::PadZeros], *length) {
+                    let row = std::iter::once(before).chain(number.iter().cloned());
+                    rules.push(Rule::new(row).run(0, zeros[missing]));
+                }
+                if let Some(after) = wide(&[Mark::PadRight], *length) {
+                    rules.push(rule![after].back(from_end()).run(0, spaces[missing]));
+                }
+            }
+            for (text, length) in &texts {
+                if let Some(before) = wide(&[Mark::PadLeft], *length) {
+                    rules.push(rule![before, text].run(0, spaces[missing]));
+                }
+                if let Some(after) = wide(&[Mark::PadRight, Mark::PadText], *length) {
+                    rules.push(rule![after].back([text.clone()]).run(0, spaces[missing]));
+                }
+            }
+        }
+        let strings = Set::from(self.sized);
+        rules.push(rule![mark(Mark::QuoteBefore)].ahead([strings.clone()]).run(0, to_quote));
+        rules.push(rule![mark(Mark::QuoteAfter)].back([strings]).run(0, to_quote));
+        // there is one after the last item too
+        let ends = set![mark(Mark::Close(false)), mark(Mark::Close(true))];
+        rules.push(rule![mark(Mark::Separator)].ahead([ends]).run(0, self.cells.delete));
+        self.pass("marks", None, rules);
     }
 
     fn strings(&mut self) {
@@ -402,17 +534,27 @@ impl Builder<'_> {
     fn values(&mut self) {
         let out = self.cells.out;
         let delete = self.cells.delete;
-        let character = |character: char| {
-            let index = self.text.list().iter().position(|&other| other == character);
-            self.hidden.at(index.expect("a character that can be printed"))
+        let word = |word: &str| {
+            word.chars()
+                .map(|character| self.character(character))
+                .collect::<Vec<_>>()
         };
-        let word = |word: &str| word.chars().map(character).collect::<Vec<_>>();
-        let mut entries = vec![
+        let mut signs: BTreeMap<Glyph, Vec<Glyph>> = self.vm.marks.iter().map(|mark| (mark, Vec::new())).collect();
+        let shown = [
+            (Mark::Separator, ", "),
+            (Mark::Open(false), "["),
+            (Mark::Close(false), "]"),
+            (Mark::Open(true), "("),
+            (Mark::Close(true), ")"),
+        ];
+        signs.extend(shown.map(|(mark, shown)| (self.vm.marks.at(mark.index()), word(shown))));
+        let mut entries: Vec<_> = signs.into_iter().collect();
+        entries.extend([
             (self.vm.minus, word("-")),
             (out.special(TRUE), word("true")),
             (out.special(FALSE), word("false")),
             (out.special(UNIT), word("()")),
-        ];
+        ]);
         for value in 0..1000 {
             entries.push((out.small.at(value), word(&value.to_string())));
             entries.extend(out.groups.map(|group| (group.at(value), word(&format!("{value:03}")))));
