@@ -210,6 +210,9 @@ mod tests {
         program.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
     }
 
+    /// Chrome moves output out of sight when its program is wider than 16,384 px, and the games are 14 px high.
+    const WIDEST: usize = 16_384 * 10 / 84;
+
     /// `play.js` gives the program this much space, and a font cannot do anything about a game that needs more.
     #[test]
     fn games_have_enough_fuel() {
@@ -224,7 +227,9 @@ mod tests {
         for game in [zigzag, long, short] {
             let steps: usize = game.iter().map(|turn| turn % 100).sum();
             let length = 1000 + 11 * steps + 52 * game.len();
-            let line = format!("{:<length$}", program.replace(turns, &format!("{game:?}")));
+            let code = program.replace(turns, &format!("{game:?}"));
+            assert!(code.chars().count() <= WIDEST);
+            let line = format!("{code:<length$}");
             let output = runner.run_with(&line, Budget::Browser).output;
             assert!(
                 output.contains(&format!("{} steps left", 600 - steps as i32)),
@@ -248,7 +253,9 @@ mod tests {
         for (walk, sees) in [(vec![101], "▒"), (way_out, "you found the way out"), (wander, "·")] {
             let steps: usize = walk.iter().map(|part| part % 100).sum();
             let length = 8400 + 22 * steps + 20 * walk.len();
-            let line = format!("{:<length$}", program.replace(moves, &format!("{walk:?}")));
+            let code = program.replace(moves, &format!("{walk:?}"));
+            assert!(code.chars().count() <= WIDEST);
+            let line = format!("{code:<length$}");
             let output = runner.run_with(&line, Budget::Browser).output;
             assert!(output.contains(sees), "{output}");
             assert!(output.lines().count() >= 15, "{output}");

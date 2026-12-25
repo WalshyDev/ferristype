@@ -206,15 +206,22 @@ footer p { max-width: 44rem; margin: 0; }
 .play main { max-width: 62rem; margin: 0 auto; padding-top: clamp(1.2rem, 3vw, 2.2rem); }
 .board {
   --out: var(--green);
-  margin-top: 1.8rem;
-  --size: clamp(.95rem, 4.1vw, 1.75rem);
+  /* Chrome cannot put output more than 16,384 px to the left of the end of its program, and moves it out of sight
+     instead. So the games are small, which keeps their long programs short enough, and then drawn bigger */
+  --size: min(14px, 3.55vw);
+  --scale: 1;
+  width: calc(100% / var(--scale));
+  height: var(--height);
+  --height: calc((var(--rows) + 1) * 1.32 * var(--size) + 2.4rem);
+  margin: 1.8rem 0 calc(var(--height) * (var(--scale) - 1) + 1.5rem);
+  transform: scale(var(--scale));
+  transform-origin: 0 0;
   overflow: hidden;
   touch-action: none;
   user-select: none;
   cursor: default;
 }
-/* 40 columns have to fit on a phone */
-.view { --out: var(--shell); --size: clamp(.8rem, 3.55vw, 1.6rem); }
+.view { --out: var(--shell); }
 .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 1.5rem 2.5rem; margin-top: 1.5rem; }
 .controls p { margin: 0 0 .6rem; }
 .pad { display: grid; grid-template-columns: repeat(3, 3.2rem); gap: .35rem; }
@@ -223,6 +230,12 @@ footer p { max-width: 44rem; margin: 0; }
 .pad button:first-child { grid-column: 2; }
 .pad button:nth-child(2) { grid-column: 1; }
 
+@media (min-width: 35rem) {
+  .board { --scale: 1.25; }
+}
+@media (min-width: 48rem) {
+  .board { --scale: 1.75; }
+}
 @media (max-width: 62rem) {
   .pitch { grid-column: 1 / -1; grid-row: 3; margin-top: 1.5rem; max-width: 40rem; }
 }

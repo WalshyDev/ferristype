@@ -13,6 +13,11 @@ const TYPES = {
 /** Less than this is a stray speck and not a line of text. */
 const FEWEST_PIXELS = 40;
 const MOST_MOVED = 60;
+/** Games write what somebody did into an array, and these are as long as they get. */
+const LONG_GAMES = {
+  'play.html': Array(32).fill([201, 302, 403, 302]).flat(),
+  'maze.html': Array(50).fill([101, 201]).flat(),
+};
 
 const [name = 'chromium', shots] = process.argv.slice(2);
 
@@ -38,7 +43,10 @@ function serve() {
 function launch() {
   const isChannel = name === 'chrome' || name === 'msedge';
 
-  return isChannel ? playwright.chromium.launch({ channel: name }) : playwright[name].launch();
+  // with a window, because Chrome without one puts glyphs in other places
+  return isChannel
+    ? playwright.chromium.launch({ channel: name, headless: false })
+    : playwright[name].launch();
 }
 
 /** The program itself is the first line, and everything below it comes from the font's rules. */
@@ -46,8 +54,8 @@ function findOutput(program) {
   return program.evaluate((element) => {
     const box = element.getBoundingClientRect();
     const style = getComputedStyle(element);
-    const line = parseFloat(style.lineHeight);
-    const [left, top] = [parseFloat(style.paddingLeft), parseFloat(style.paddingTop)];
+    const scale = box.width / element.offsetWidth;
+    const [line, left, top] = [style.lineHeight, style.paddingLeft, style.paddingTop].map((size) => parseFloat(size) * scale);
 
     return {
       x: Math.floor(box.left + scrollX + Math.max(left - 6, 0)),
@@ -88,6 +96,21 @@ function countInk(page, picture, parts) {
   }, [`data:image/png;base64,${picture.toString('base64')}`, parts]);
 }
 
+/** Adds an error for each program that draws nothing, and returns the picture. */
+async function findBlanks(page, programs, errors, path) {
+  const labels = await Promise.all(programs.map((program) => program.getAttribute('aria-label')));
+  const parts = await Promise.all(programs.map(findOutput));
+  const picture = await page.screenshot({ fullPage: true });
+
+  for (const [i, ink] of (await countInk(page, picture, parts)).entries()) {
+    if (ink < FEWEST_PIXELS) {
+      errors.push(`${path}: "${labels[i]}" draws no output`);
+    }
+  }
+
+  return picture;
+}
+
 async function check(browser, address, path) {
   const page = await browser.newPage({ viewport: { width: 1200, height: 900 } });
   const errors = [];
@@ -112,19 +135,22 @@ async function check(browser, address, path) {
   const programs = await page.locator('.program').all();
   console.log(`${path}: ${programs.length} programs, laid out after ${time} ms`);
 
-  const labels = await Promise.all(programs.map((program) => program.getAttribute('aria-label')));
-  const parts = await Promise.all(programs.map(findOutput));
-  const picture = await page.screenshot({ fullPage: true });
-
-  for (const [i, ink] of (await countInk(page, picture, parts)).entries()) {
-    if (ink < FEWEST_PIXELS) {
-      errors.push(`${path}: "${labels[i]}" draws no output`);
-    }
-  }
+  const picture = await findBlanks(page, programs, errors, path);
 
   if (shots) {
     await mkdir(shots, { recursive: true });
     await writeFile(join(shots, `${name}-${path}.png`), picture);
+  }
+
+  if (LONG_GAMES[path]) {
+    await programs[0].evaluate((element, game) => {
+      element.textContent = element.textContent.trimEnd().replace(/\[[^\]]*\]/, `[${game.join(', ')}]`).padEnd(15900);
+    }, LONG_GAMES[path]);
+    const longPicture = await findBlanks(page, programs, errors, `${path} after a long game`);
+
+    if (shots) {
+      await writeFile(join(shots, `${name}-${path}-long.png`), longPicture);
+    }
   }
 
   await page.close();

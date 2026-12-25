@@ -31,7 +31,7 @@ pre {
 }
 ```
 
-A program is one line of text. Letter spacing turns the rules off, and wrapping cuts a program in two. Leave empty space below the line for the output. Whole and half pixel sizes are best: at others, Chrome puts the output of long programs a little to the left.
+A program is one line of text. Letter spacing turns the rules off, and wrapping cuts a program in two. Leave empty space below the line for the output. Whole and half pixel sizes are best: at others, Chrome puts the output of long programs a little to the left. Chrome also loses the output when the program is wider than 16,384 px, which is 1,950 characters at 14 px. Spaces at the end do not count.
 
 It works in Chrome, Firefox and Safari. Chrome and Firefox shape text with HarfBuzz, which the tests use. Safari uses Apple's Core Text, and CI opens the site in it, and in Chrome, Edge and Firefox on Windows.
 
